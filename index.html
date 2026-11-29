@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0f766e">
+  <meta name="description" content="Sales dashboard: revenue, pipeline and conversion.">
+  <title>Sales Dashboard</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="topbar">
+    <h1>Sales</h1>
+    <div class="topbar-actions">
+      <button type="button" class="btn btn-primary" id="addBtn" aria-haspopup="dialog">
+        <span aria-hidden="true">+</span> Add sale
+      </button>
+      <details class="menu" id="menu">
+        <summary class="btn btn-icon" aria-label="More actions">⋯</summary>
+        <div class="menu-panel" role="menu">
+          <label class="menu-item" role="menuitem" tabindex="0">Import CSV
+            <input type="file" id="importInput" accept=".csv,text/csv" hidden>
+          </label>
+          <button type="button" class="menu-item" role="menuitem" id="exportBtn">Export CSV</button>
+          <button type="button" class="menu-item" role="menuitem" id="demoBtn">Load demo data</button>
+          <button type="button" class="menu-item danger" role="menuitem" id="clearBtn">Delete all data…</button>
+        </div>
+      </details>
+    </div>
+  </header>
+
+  <section class="filters" aria-label="Filters">
+    <div class="field">
+      <label for="period">Period</label>
+      <select id="period"></select>
+    </div>
+    <div class="field custom-range" id="customRange" hidden>
+      <label for="fromDate">From</label>
+      <input type="date" id="fromDate">
+    </div>
+    <div class="field custom-range" hidden>
+      <label for="toDate">To</label>
+      <input type="date" id="toDate">
+    </div>
+    <div class="field">
+      <label for="repFilter">Rep</label>
+      <select id="repFilter"><option value="">All reps</option></select>
+    </div>
+    <div class="field">
+      <label for="sourceFilter">Source</label>
+      <select id="sourceFilter"><option value="">All sources</option></select>
+    </div>
+    <details class="field settings">
+      <summary>Settings</summary>
+      <div class="settings-grid">
+        <div class="field">
+          <label for="tz">Reporting time zone</label>
+          <select id="tz"></select>
+        </div>
+        <div class="field">
+          <label for="currency">Currency</label>
+          <select id="currency"></select>
+        </div>
+      </div>
+    </details>
+  </section>
+
+  <main id="main">
+    <div id="banner" class="banner" role="status" hidden></div>
+
+    <p class="range-caption" id="rangeCaption"></p>
+
+    <section class="kpis" id="kpis" aria-label="Key metrics"></section>
+
+    <section class="card" aria-labelledby="chartTitle">
+      <div class="card-head">
+        <h2 id="chartTitle">Daily revenue</h2>
+        <span class="muted small">by close date</span>
+      </div>
+      <div class="chart" id="chart"></div>
+      <p class="chart-readout small" id="chartReadout" aria-live="polite">Tap a bar for details.</p>
+    </section>
+
+    <section class="card" aria-labelledby="breakdownTitle">
+      <div class="card-head">
+        <h2 id="breakdownTitle">Breakdown</h2>
+        <div class="segmented" role="tablist" aria-label="Group by">
+          <button type="button" role="tab" id="tabRep" aria-selected="true" data-group="byRep">Rep</button>
+          <button type="button" role="tab" id="tabSource" aria-selected="false" data-group="bySource">Source</button>
+        </div>
+      </div>
+      <div class="table-wrap" id="breakdown" role="tabpanel"></div>
+    </section>
+
+    <section class="card" aria-labelledby="recordsTitle">
+      <div class="card-head">
+        <h2 id="recordsTitle">Records</h2>
+        <span class="muted small" id="recordsCount"></span>
+      </div>
+      <div class="records-tools">
+        <label class="sr-only" for="search">Search records</label>
+        <input type="search" id="search" placeholder="Search customer, rep, source…" autocomplete="off">
+        <label class="sr-only" for="statusFilter">Status</label>
+        <select id="statusFilter">
+          <option value="">Any status</option>
+          <option value="open">Open</option>
+          <option value="won">Won</option>
+          <option value="lost">Lost</option>
+        </select>
+      </div>
+      <div id="dupeNotice" class="notice" hidden></div>
+      <ul class="records" id="records"></ul>
+      <button type="button" class="btn btn-ghost wide" id="moreBtn" hidden>Show more</button>
+    </section>
+  </main>
+
+  <dialog id="dialog" aria-labelledby="dialogTitle">
+    <form id="form" method="dialog" novalidate>
+      <header class="dialog-head">
+        <h2 id="dialogTitle">Add sale</h2>
+        <button type="button" class="btn btn-icon" id="closeDialog" aria-label="Close">✕</button>
+      </header>
+      <div class="form-body">
+        <input type="hidden" name="recordId">
+        <div class="field">
+          <label for="fCustomer">Customer</label>
+          <input id="fCustomer" name="customer" required maxlength="120" autocomplete="off">
+        </div>
+        <div class="row-2">
+          <div class="field">
+            <label for="fRep">Rep</label>
+            <input id="fRep" name="rep" list="repList" maxlength="120" autocomplete="off" placeholder="Unassigned">
+          </div>
+          <div class="field">
+            <label for="fSource">Source</label>
+            <input id="fSource" name="source" list="sourceList" maxlength="120" autocomplete="off" placeholder="Unknown">
+          </div>
+        </div>
+        <div class="row-2">
+          <div class="field">
+            <label for="fStatus">Status</label>
+            <select id="fStatus" name="status">
+              <option value="won">Won</option>
+              <option value="open">Open</option>
+              <option value="lost">Lost</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="fValue">Value</label>
+            <input id="fValue" name="value" inputmode="decimal" required placeholder="0.00" autocomplete="off">
+          </div>
+        </div>
+        <fieldset class="row-2">
+          <legend>Lead created <span class="muted small tz-note"></span></legend>
+          <div class="field">
+            <label class="sr-only" for="fCreatedDate">Created date</label>
+            <input type="date" id="fCreatedDate" name="createdDate" required>
+          </div>
+          <div class="field">
+            <label class="sr-only" for="fCreatedTime">Created time</label>
+            <input type="time" id="fCreatedTime" name="createdTime" required>
+          </div>
+        </fieldset>
+        <fieldset class="row-2" id="closedFields">
+          <legend>Closed <span class="muted small tz-note"></span></legend>
+          <div class="field">
+            <label class="sr-only" for="fClosedDate">Closed date</label>
+            <input type="date" id="fClosedDate" name="closedDate">
+          </div>
+          <div class="field">
+            <label class="sr-only" for="fClosedTime">Closed time</label>
+            <input type="time" id="fClosedTime" name="closedTime">
+          </div>
+        </fieldset>
+        <p class="form-error" id="formError" role="alert" hidden></p>
+      </div>
+      <footer class="dialog-foot">
+        <button type="button" class="btn btn-ghost danger" id="deleteBtn" hidden>Delete</button>
+        <span class="spacer"></span>
+        <button type="button" class="btn btn-ghost" id="cancelBtn">Cancel</button>
+        <button type="submit" class="btn btn-primary" id="saveBtn">Save</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <datalist id="repList"></datalist>
+  <datalist id="sourceList"></datalist>
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+  <noscript><p class="banner">This dashboard needs JavaScript enabled.</p></noscript>
+  <script type="module" src="src/app.js"></script>
+</body>
+</html>
