@@ -24,3 +24,17 @@ test('round-trips to decimal string', () => {
   assert.equal(minorToDecimalString(125050), '1250.50');
   assert.equal(minorToDecimalString(5), '0.05');
 });
+
+import { parseMoneyExpression, formatMoney } from '../src/money.js';
+
+test('sums receipt expressions', () => {
+  assert.deepEqual(parseMoneyExpression('45 + 60.50 + 25'), { total: 13050, parts: [4500, 6050, 2500] });
+  assert.deepEqual(parseMoneyExpression('45 + '), { total: 4500, parts: [4500] }, 'trailing + from the "+ receipt" button');
+  assert.deepEqual(parseMoneyExpression(''), { total: 0, parts: [] });
+  assert.equal(parseMoneyExpression('45 + abc'), null);
+  assert.equal(parseMoneyExpression('45 - 5'), null, 'no subtraction: receipts are only ever added');
+});
+
+test('AUD shows as $', () => {
+  assert.match(formatMoney(90500, 'AUD'), /^\$905\.00$/);
+});

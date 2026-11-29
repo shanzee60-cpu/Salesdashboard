@@ -22,10 +22,9 @@ test('round trip', () => {
 });
 
 test('header aliases and required-column detection', () => {
-  const { objects, missing } = rowsToObjects([['Deal ID', 'Owner', 'Stage', 'Amount', 'Created Date'], ['7', 'Amy', 'Won', '10', '2026-01-01']]);
+  const aliases = { date: ['date'], ww: ['wakawax', 'ww'], card: ['card', 'cc'] };
+  const { objects, missing } = rowsToObjects([['Date', 'WW', 'Cc', 'Ignored'], ['2026-11-02', '35', '605', 'x']], aliases, ['date']);
   assert.deepEqual(missing, []);
-  assert.equal(objects[0].rep, 'Amy');
-  assert.equal(objects[0].status, 'Won');
-  assert.equal(objects[0]._row, 2);
-  assert.deepEqual(rowsToObjects([['customer']]).missing, ['createdAt', 'status']);
+  assert.deepEqual(objects[0], { _row: 2, date: '2026-11-02', ww: '35', card: '605' });
+  assert.deepEqual(rowsToObjects([['cash']], aliases, ['date']).missing, ['date']);
 });

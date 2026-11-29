@@ -1,104 +1,76 @@
-import { dashboard, distinctValues, LOW_SAMPLE } from './metrics.js';
-import { mergeRecords, normalizeRecord, findSuspectedDuplicates, newId } from './records.js';
-import { parseCSV, rowsToObjects, toCSV } from './csv.js';
-import { formatMoney, minorToDecimalString, CURRENCIES } from './money.js';
 import {
-  PRESETS, COMMON_ZONES, presetRange, normalizeRange, browserTimeZone, isValidTimeZone,
-  dateKeyInZone, timeInZone, zonedTimeToUtc, daysBetweenInclusive,
-} from './time.js';
-import { loadRecords, saveRecords, loadSettings, saveSettings, DATA_STORAGE_KEY } from './storage.js';
-import { demoRecords } from './demo.js';
+  DEFAULT_RATES, DEFAULT_EXTRAS_ALERT, normalizeDay, calcDay, mergeDays, weekReport, invoiceFor,
+  invoiceDate, weekdayAverages, weeklySeries, parseSummaries, dayLabel, weekEnd, weekStart, pctChange, WEEKDAYS,
+} from './wakawax.js';
+import { parseCSV, rowsToObjects, toCSV } from './csv.js';
+import { formatMoney, minorToDecimalString, parseMoney, parseMoneyExpression } from './money.js';
+import { COMMON_ZONES, addDays, browserTimeZone, dateKeyInZone, isValidTimeZone } from './time.js';
+import { loadData, saveData, loadSettings, saveSettings, DATA_KEY } from './storage.js';
 
 const $ = (sel) => document.querySelector(sel);
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const PAGE = 50;
+const money = (c, compact) => formatMoney(c, 'AUD', { compact });
+/** "$420" for whole dollars, "$420.50" otherwise: saves width in tight rows on a phone. */
+const moneyShort = (c) => (c % 100 === 0 ? `$${intFmt.format(c / 100)}` : money(c));
+const intFmt = new Intl.NumberFormat('en-AU');
+const pctFmt = new Intl.NumberFormat('en-AU', { style: 'percent', maximumFractionDigits: 0 });
 
 // ---------------------------------------------------------------- state
 
-const saved = loadSettings();
+function readSettings() {
+  const s = loadSettings();
+  const rates = {};
+  for (const k of Object.keys(DEFAULT_RATES)) rates[k] = Number.isSafeInteger(s.rates?.[k]) && s.rates[k] >= 0 ? s.rates[k] : DEFAULT_RATES[k];
+  return {
+    tz: isValidTimeZone(s.tz) ? s.tz : 'Australia/Sydney',
+    rates,
+    extrasAlert: Number.isSafeInteger(s.extrasAlert) && s.extrasAlert > 0 ? s.extrasAlert : DEFAULT_EXTRAS_ALERT,
+    lastInvoice: Number.isSafeInteger(s.lastInvoice) && s.lastInvoice > 0 ? s.lastInvoice : null,
+    measure: ['commission', 'total', 'ww'].includes(s.measure) ? s.measure : 'commission',
+    fromName: s.fromName || '', fromAbn: s.fromAbn || '',
+    billName: s.billName || '', billAbn: s.billAbn || '', billAddress: s.billAddress || '',
+  };
+}
+
 const state = {
-  records: [],
-  tz: isValidTimeZone(saved.tz) ? saved.tz : browserTimeZone(),
-  currency: CURRENCIES.includes(saved.currency) ? saved.currency : 'GBP',
-  period: saved.period in PRESETS ? saved.period : '30d',
-  custom: normalizeRange(saved.from, saved.to),
-  rep: '',
-  source: '',
-  group: saved.group === 'bySource' ? 'bySource' : 'byRep',
-  search: '',
-  status: '',
-  shown: PAGE,
-  selectedDay: null,
-  dismissedDupes: new Set(),
+  days: [],
+  weeks: {},
+  settings: readSettings(),
+  week: null, // Sunday that ends the selected week
+  selectedBar: null,
 };
-
-function persistSettings() {
-  saveSettings({
-    tz: state.tz, currency: state.currency, period: state.period, group: state.group,
-    from: state.custom?.from, to: state.custom?.to,
-  });
-}
-
-function range() {
-  if (state.period === 'custom' && state.custom) return state.custom;
-  return presetRange(state.period === 'custom' ? '30d' : state.period, state.tz);
-}
-
-const money = (m, compact) => formatMoney(m, state.currency, { compact });
-const pctFmt = new Intl.NumberFormat(undefined, { style: 'percent', maximumFractionDigits: 1 });
-const intFmt = new Intl.NumberFormat();
-const dayFmtCache = new Map();
-function fmtDay(key, opts = { day: 'numeric', month: 'short' }) {
-  // Format a calendar key without re-interpreting it in any zone.
-  const k = JSON.stringify(opts);
-  let f = dayFmtCache.get(k);
-  if (!f) { f = new Intl.DateTimeFormat(undefined, { ...opts, timeZone: 'UTC' }); dayFmtCache.set(k, f); }
-  return f.format(new Date(`${key}T00:00:00Z`));
-}
+const today = () => dateKeyInZone(Date.now(), state.settings.tz);
+const calcOpts = () => ({ extrasAlert: state.settings.extrasAlert });
+state.week = weekEnd(today());
 
 // ---------------------------------------------------------------- persistence
 
-function commit(records, message) {
-  state.records = records;
-  const res = saveRecords(records);
+function commit(message) {
+  const res = saveData(state);
   if (!res.ok) showBanner(res.error);
   if (message) toast(message);
-  // Render now, not next frame: a confirmation must never appear beside stale numbers.
-  if (raf) { cancelAnimationFrame(raf); raf = 0; }
-  render();
+  render(); // synchronous: a confirmation must never sit beside stale numbers
 }
 
 function initData() {
-  const { records, dropped, error } = loadRecords();
-  state.records = records;
+  const { days, weeks, dropped, error } = loadData();
+  state.days = days;
+  state.weeks = weeks;
   if (error) showBanner(error);
-  else if (dropped) showBanner(`${dropped} saved record(s) were invalid or duplicated and were ignored.`);
+  else if (dropped) showBanner(`${dropped} saved day(s) were invalid or duplicated and were ignored.`);
 }
 
-// Keep multiple open tabs consistent instead of last-writer-wins clobbering.
 window.addEventListener('storage', (e) => {
-  if (e.key !== DATA_STORAGE_KEY) return;
-  state.records = loadRecords().records;
+  if (e.key !== DATA_KEY) return;
+  const { days, weeks } = loadData();
+  state.days = days; state.weeks = weeks;
   toast('Updated from another tab');
-  scheduleRender();
+  render();
 });
 
-// ---------------------------------------------------------------- derived data
-
-// Recomputed only when the records array changes (every mutation replaces it),
-// not on every keystroke in search.
-let derivedFor = null;
-let derived = null;
-function getDerived() {
-  if (derivedFor !== state.records) {
-    derivedFor = state.records;
-    derived = {
-      reps: distinctValues(state.records, 'rep'),
-      sources: distinctValues(state.records, 'source'),
-      dupes: findSuspectedDuplicates(state.records),
-    };
-  }
-  return derived;
+const weekMeta = (we) => state.weeks[we] || { incentive: null, invoiceNumber: null, invoicedAt: null };
+function setWeekMeta(we, patch) {
+  state.weeks = { ...state.weeks, [we]: { ...weekMeta(we), ...patch } };
 }
 
 // ---------------------------------------------------------------- render
@@ -110,458 +82,677 @@ function scheduleRender() {
 }
 
 function render() {
-  const r = range();
-  const q = { ...r, tz: state.tz, rep: state.rep, source: state.source };
-  const d = dashboard(state.records, q);
-  renderFilters();
-  renderCaption(r, d);
-  renderKpis(d);
-  renderChart(d.current.daily);
-  renderBreakdown(d.current[state.group]);
-  renderRecords();
+  if (raf) { cancelAnimationFrame(raf); raf = 0; }
+  const t = today();
+  const report = weekReport(state.days, state.week, { today: t, ...calcOpts() });
+  renderWeekNav(report, t);
+  renderKpis(report);
+  renderAlerts(report);
+  renderDays(report);
+  renderInvoice(report);
+  renderChart(t);
+  renderInsights(t);
 }
 
-function setOptions(select, values, current, allLabel) {
-  const html = [`<option value="">${esc(allLabel)}</option>`]
-    .concat(values.map((v) => `<option value="${esc(v)}">${esc(v)}</option>`)).join('');
-  if (select.dataset.sig !== html) { select.innerHTML = html; select.dataset.sig = html; }
-  // A filter value that no longer exists (e.g. rep deleted) must not silently filter to nothing.
-  if (current && !values.some((v) => v.toLowerCase() === current.toLowerCase())) return '';
-  select.value = values.find((v) => v.toLowerCase() === current.toLowerCase()) ?? '';
-  return current;
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+function fmtRange(start, end) {
+  const f = (k, withYear) => {
+    const [y, m, d] = k.split('-').map(Number);
+    return `${d} ${MONTHS[m - 1]}${withYear ? ` ${y}` : ''}`;
+  };
+  return `Mon ${f(start)} – Sun ${f(end, true)}`;
 }
 
-function renderFilters() {
-  const { reps, sources } = getDerived();
-  state.rep = setOptions($('#repFilter'), reps, state.rep, 'All reps');
-  state.source = setOptions($('#sourceFilter'), sources, state.source, 'All sources');
-  $('#repList').innerHTML = reps.map((v) => `<option value="${esc(v)}">`).join('');
-  $('#sourceList').innerHTML = sources.map((v) => `<option value="${esc(v)}">`).join('');
-  const custom = state.period === 'custom';
-  document.querySelectorAll('.custom-range').forEach((el) => { el.hidden = !custom; });
-  if (custom) {
-    const r = range();
-    $('#fromDate').value = r.from;
-    $('#toDate').value = r.to;
+function renderWeekNav(report, t) {
+  $('#weekLabel').textContent = fmtRange(report.start, report.end);
+  const meta = weekMeta(report.end);
+  const chip = $('#weekStatus');
+  if (meta.invoicedAt) { chip.textContent = `Invoiced #${meta.invoiceNumber}`; chip.className = 'chip good'; }
+  else if (report.inProgress) {
+    chip.textContent = report.missing.length ? `In progress · ${report.missing.length} day(s) not logged` : 'This week · in progress';
+    chip.className = report.missing.length ? 'chip warn' : 'chip';
   }
-  document.querySelectorAll('.tz-note').forEach((el) => { el.textContent = `(${state.tz})`; });
+  else if (report.missing.length) { chip.textContent = `${report.missing.length} day(s) not logged`; chip.className = 'chip warn'; }
+  else { chip.textContent = 'Ready to invoice'; chip.className = 'chip warn'; }
+  $('#nextWeek').disabled = report.end >= weekEnd(t);
+  $('#thisWeekBtn').hidden = state.week === weekEnd(t);
 }
 
-function renderCaption(r, d) {
-  const days = daysBetweenInclusive(r.from, r.to);
-  const p = d.previousRange;
-  $('#rangeCaption').textContent =
-    `${fmtDay(r.from, { day: 'numeric', month: 'short', year: 'numeric' })} – ${fmtDay(r.to, { day: 'numeric', month: 'short', year: 'numeric' })}` +
-    ` · ${days} day${days === 1 ? '' : 's'} · ${state.tz} · compared with ${fmtDay(p.from)} – ${fmtDay(p.to)}`;
+function deltaHtml(cur, prev, hasPrev) {
+  const v = hasPrev ? pctChange(cur, prev) : null;
+  if (v === null) return '<span class="delta">no comparison</span>';
+  if (Math.abs(v) < 0.0005) return '<span class="delta">no change</span>';
+  return `<span class="delta ${v > 0 ? 'up' : 'down'}">${v > 0 ? '+' : '−'}${pctFmt.format(Math.abs(v))}</span>`;
 }
 
-function deltaHtml(v, kind, caveat) {
-  if (v === null || v === undefined) return '<span class="delta">no comparison</span>';
-  if (Math.abs(v) < 1e-9) return '<span class="delta">no change</span>';
-  const cls = caveat ? 'caveat' : v > 0 ? 'up' : 'down';
-  const sign = v > 0 ? '+' : '−';
-  const text = kind === 'pts'
-    ? `${sign}${(Math.abs(v) * 100).toFixed(1)} pts`
-    : `${sign}${pctFmt.format(Math.abs(v))}`;
-  return caveat
-    ? `<span class="delta ${cls}" title="${esc(caveat)}" tabindex="0">${text}*</span>`
-    : `<span class="delta ${cls}">${text}</span>`;
+/** Unit counts change by absolute amounts: "+2", not "+200%" from 1 to 3. */
+function unitDeltaHtml(cur, prev, hasPrev) {
+  if (!hasPrev) return '<span class="delta">no comparison</span>';
+  const d = cur - prev;
+  if (d === 0) return '<span class="delta">no change</span>';
+  return `<span class="delta ${d > 0 ? 'up' : 'down'}">${d > 0 ? '+' : '−'}${intFmt.format(Math.abs(d))}</span>`;
 }
 
-function rateHtml(rt) {
-  return rt.value === null ? '—' : pctFmt.format(rt.value);
-}
-
-function renderKpis({ current: c, delta }) {
-  const immature = delta.cohortImmature
-    ? 'This period has a larger share of still-open leads than the comparison period, so this change is not like-for-like.'
-    : null;
-  const sample = (rt) => (rt.lowSample ? ` <span class="badge" title="Fewer than ${LOW_SAMPLE} — treat with caution">small sample</span>` : '');
+function renderKpis(r) {
+  const t = r.totals, p = r.previous, has = r.previousHasData;
+  const c = r.comparable ?? t; // like-for-like window for % changes
+  const meta = weekMeta(r.end);
+  const inc = Number.isSafeInteger(meta.incentive) ? meta.incentive : null;
   const tiles = [
-    { label: 'Revenue', value: money(c.revenue), meta: `${deltaHtml(delta.revenue)}<span>won, by close date</span>` },
-    { label: 'Deals won', value: intFmt.format(c.wonDeals), meta: `${deltaHtml(delta.wonDeals)}<span>by close date</span>` },
-    { label: 'Avg deal size', value: money(c.avgDealSize), meta: `${deltaHtml(delta.avgDealSize)}<span>revenue ÷ deals won</span>` },
-    { label: 'New leads', value: intFmt.format(c.leads), meta: `${deltaHtml(delta.leads)}<span>by created date</span>` },
-    {
-      label: 'Lead conversion', value: rateHtml(c.leadConversion),
-      meta: `${deltaHtml(delta.leadConversion, 'pts', immature)}<span>${c.leadConversion.numerator} of ${c.leadConversion.denominator} new leads won</span>${sample(c.leadConversion)}`,
-    },
-    {
-      label: 'Win rate', value: rateHtml(c.winRate),
-      meta: `${deltaHtml(delta.winRate, 'pts', immature)}<span>won ÷ (won + lost), new leads</span>${sample(c.winRate)}`,
-    },
+    { label: 'Commission', value: money(t.commission + (inc ?? 0)),
+      // Delta is on commission excl. incentive both sides, so the incentive can't fake a trend.
+      meta: `${deltaHtml(c.commission, p.commission, has)}<span>${inc === null ? 'excl. incentive' : `incl. ${money(inc)} incentive`}</span>` },
+    { label: 'Total retail', value: money(t.total), meta: `${deltaHtml(c.total, p.total, has)}<span>card + cash</span>` },
+    { label: 'Wakawax', value: intFmt.format(t.ww), meta: `${unitDeltaHtml(c.ww, p.ww, has)}<span>units vs ${intFmt.format(p.ww)}</span>` },
+    { label: 'Microfibre', value: intFmt.format(t.mf), meta: `${unitDeltaHtml(c.mf, p.mf, has)}<span>units vs ${intFmt.format(p.mf)}</span>` },
+    { label: 'Extras', value: money(t.extras), meta: `<span class="${t.extras < 0 ? 'delta down' : ''}">${t.extras < 0 ? 'short overall' : 'total − units × price'}</span>` },
+    { label: 'Card / cash', value: t.cardShare === null ? '—' : `${pctFmt.format(t.cardShare)} / ${pctFmt.format(1 - t.cardShare)}`,
+      meta: `<span>${money(t.card, true)} card · ${money(t.cash, true)} cash</span>` },
   ];
-  let html = tiles.map((t) => `
+  $('#kpis').innerHTML = tiles.map((x) => `
     <article class="kpi">
-      <div class="kpi-label">${t.label}</div>
-      <div class="kpi-value">${t.value}</div>
-      <div class="kpi-meta">${t.meta}</div>
+      <div class="kpi-label">${x.label}</div>
+      <div class="kpi-value">${x.value}</div>
+      <div class="kpi-meta">${x.meta}</div>
     </article>`).join('');
-  if (c.cohortOpen > 0) {
-    html += `<p class="notice" style="grid-column:1/-1;margin:0">${intFmt.format(c.cohortOpen)} of this period's ${intFmt.format(c.leads)} new leads are still open, so conversion figures may still rise.${immature ? ' Conversion changes marked * compare a younger cohort with a more mature one and are shown without good/bad colouring.' : ''}</p>`;
-  }
-  $('#kpis').innerHTML = html;
+  const span = r.comparedDays === 1 ? 'Monday' : `Mon–${WEEKDAYS[r.comparedDays - 1]?.slice(0, 3)}`;
+  $('#compareCaption').textContent = r.comparedDays === 0 ? 'Changes appear once the first day of the week is logged.'
+    : !has ? 'Nothing logged in the matching days of last week, so there is no comparison.'
+      : r.inProgress
+        ? `Changes compare ${span} with ${span} last week (logged days only), not a part week against a full one.`
+        : 'Changes compare with the previous full week.';
 }
 
-function renderChart(daily) {
-  const el = $('#chart');
-  const readout = $('#chartReadout');
-  const max = Math.max(0, ...daily.map((d) => d.revenue));
-  if (!daily.length || max === 0) {
-    el.innerHTML = '<div class="empty">No won revenue in this period.</div>';
-    readout.textContent = '';
-    return;
+function renderAlerts(r) {
+  const out = [];
+  if (r.missing.length) out.push(`<div class="alert">Not logged: ${r.missing.map(dayLabel).join(', ')}. Day off, or not entered yet?</div>`);
+  for (const row of r.flagged) {
+    for (const f of row.calc.flags) out.push(`<div class="alert ${f.level === 'bad' ? 'bad' : ''}"><strong>${esc(dayLabel(row.date))}:</strong> ${esc(f.text)}</div>`);
   }
-  const n = daily.length;
-  const W = 1000, H = 200;
-  const slot = W / n;
-  const gap = n > 60 ? 0 : slot * 0.2;
-  const bars = daily.map((d, i) => {
-    const h = d.revenue === 0 ? 2 : Math.max(3, (d.revenue / max) * (H - 4));
-    const label = `${fmtDay(d.day, { weekday: 'short', day: 'numeric', month: 'short' })}: ${money(d.revenue)}`;
-    const pressed = state.selectedDay === d.day;
-    // Visible bar + full-height invisible hit area so thin bars are still tappable.
-    return `<g data-day="${d.day}">
-      <rect class="hit" x="${i * slot}" y="0" width="${slot}" height="${H}"/>
-      <rect class="bar${d.revenue === 0 ? ' zero' : ''}" x="${i * slot + gap / 2}" y="${H - h}" width="${Math.max(slot - gap, 1)}" height="${h}"
-        tabindex="0" role="button" aria-pressed="${pressed}" aria-label="${esc(label)}"><title>${esc(label)}</title></rect></g>`;
+  $('#weekAlerts').innerHTML = out.join('');
+}
+
+function renderDays(r) {
+  $('#days').innerHTML = r.rows.map((row) => {
+    const [dn, dd] = dayLabel(row.date).split(' ');
+    const name = `<span class="day-name">${dn}<span class="day-date">${dd}</span></span>`;
+    if (row.status === 'future') {
+      return `<li><button type="button" class="day" disabled>${name}<span class="day-units muted">—</span></button></li>`;
+    }
+    if (row.status === 'pending') {
+      return `<li><button type="button" class="day pending" data-date="${row.date}">${name}<span class="day-units">Today · tap to log</span></button></li>`;
+    }
+    if (row.status === 'missing') {
+      return `<li><button type="button" class="day missing" data-date="${row.date}">${name}<span class="day-units">Not logged · tap to add</span></button></li>`;
+    }
+    const e = row.entry, c = row.calc;
+    if (e.off) {
+      return `<li><button type="button" class="day" data-date="${row.date}">${name}<span class="day-units muted">Day off</span><span class="day-total muted">—</span><span class="day-sub">${esc(e.note)}</span></button></li>`;
+    }
+    const level = c.flags.find((f) => f.level === 'bad') ? 'bad' : c.flags.length ? 'warn' : '';
+    return `<li><button type="button" class="day" data-date="${row.date}">
+      ${name}
+      <span class="day-units">${e.ww} WW · ${e.mf} MF</span>
+      <span class="day-total">${money(c.total)}</span>
+      <span class="day-sub">Card ${moneyShort(e.card)} · Cash ${moneyShort(e.cash)}${e.note ? ` · ${esc(e.note)}` : ''}</span>
+      <span class="day-extras ${level}">extras ${money(c.extras)}</span>
+    </button></li>`;
   }).join('');
-  el.innerHTML = `
-    <span class="chart-ymax">${money(max, true)}</span>
-    <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="group" aria-label="Daily revenue bar chart">
-      <line class="grid" x1="0" x2="${W}" y1="${H}" y2="${H}"/>
-      <line class="grid" x1="0" x2="${W}" y1="${H / 2}" y2="${H / 2}" stroke-dasharray="4 4"/>
-      ${bars}
-    </svg>
-    <div class="chart-axis"><span>${fmtDay(daily[0].day)}</span><span>${fmtDay(daily[n - 1].day)}</span></div>`;
-  const sel = daily.find((d) => d.day === state.selectedDay);
-  readout.textContent = sel
-    ? `${fmtDay(sel.day, { weekday: 'long', day: 'numeric', month: 'long' })}: ${money(sel.revenue)}`
-    : 'Tap a bar for details.';
 }
 
-function renderBreakdown(rows) {
-  const el = $('#breakdown');
-  document.querySelectorAll('.segmented [role=tab]').forEach((b) => b.setAttribute('aria-selected', String(b.dataset.group === state.group)));
-  if (!rows.length) { el.innerHTML = '<div class="empty">No activity in this period.</div>'; return; }
-  const label = state.group === 'byRep' ? 'Rep' : 'Source';
-  const cell = (rt) => rt.value === null ? '—' : `${pctFmt.format(rt.value)}${rt.lowSample ? '*' : ''}`;
-  const anyLow = rows.some((r) => r.leadConversion.lowSample || r.winRate.lowSample);
-  el.innerHTML = `<table>
-    <thead><tr><th scope="col">${label}</th><th scope="col">Revenue</th><th scope="col">Won</th><th scope="col">Leads</th><th scope="col">Conv.</th><th scope="col">Win rate</th></tr></thead>
-    <tbody>${rows.map((r) => `<tr>
-      <th scope="row" title="${esc(r.label)}">${esc(r.label)}</th>
-      <td>${money(r.revenue)}</td><td>${r.wonDeals}</td><td>${r.leads}</td>
-      <td>${cell(r.leadConversion)}</td><td>${cell(r.winRate)}</td></tr>`).join('')}
-    </tbody></table>
-    ${anyLow ? `<p class="small muted">* fewer than ${LOW_SAMPLE} leads — differences between groups may be noise.</p>` : ''}`;
+function suggestedInvoiceNumber(we) {
+  const used = Object.entries(state.weeks).filter(([k, w]) => k !== we && w.invoicedAt && w.invoiceNumber).map(([, w]) => w.invoiceNumber);
+  const last = Math.max(state.settings.lastInvoice ?? 0, ...used, 0);
+  return last > 0 ? last + 1 : null;
 }
 
-function filteredRecords() {
-  const s = state.search.trim().toLowerCase();
-  const rep = state.rep.toLowerCase(), src = state.source.toLowerCase();
-  return state.records.filter((r) =>
-    (!state.status || r.status === state.status) &&
-    (!rep || r.rep.toLowerCase() === rep) &&
-    (!src || r.source.toLowerCase() === src) &&
-    (!s || `${r.customer} ${r.rep} ${r.source}`.toLowerCase().includes(s)),
-  ).sort((a, b) => ((b.closedAt || b.createdAt) > (a.closedAt || a.createdAt) ? 1 : -1));
-}
+let currentInvoice = null;
+function renderInvoice(r) {
+  const meta = weekMeta(r.end);
+  const inv = invoiceFor(r, meta.incentive);
+  currentInvoice = { report: r, inv, meta };
+  const number = meta.invoiceNumber ?? suggestedInvoiceNumber(r.end);
+  const numEl = $('#invNumber'), incEl = $('#incentive');
+  if (document.activeElement !== numEl) numEl.value = number ?? '';
+  if (document.activeElement !== incEl) incEl.value = meta.incentive === null ? '' : minorToDecimalString(meta.incentive);
+  const locked = Boolean(meta.invoicedAt);
+  numEl.disabled = incEl.disabled = locked;
+  $('#invDate').textContent = `Dated ${invoiceDate(r.end)} (the Sunday ending the week).`;
+  $('#invStatus').textContent = locked ? `Invoiced ${new Date(meta.invoicedAt).toLocaleDateString('en-AU')}` : '';
+  $('#invStatus').className = locked ? 'chip good' : 'chip';
 
-function renderRecords() {
-  const list = filteredRecords();
-  const shown = list.slice(0, state.shown);
-  // The list ignores the period filter (it's a lookup tool) — say so, or counts look inconsistent with the KPIs.
-  $('#recordsCount').textContent = `${intFmt.format(list.length)} of ${intFmt.format(state.records.length)} · all dates`;
-  $('#records').innerHTML = shown.length ? shown.map((r) => {
-    const when = r.closedAt || r.createdAt;
-    const day = dateKeyInZone(when, state.tz);
-    return `<li><button type="button" class="record" data-id="${esc(r.id)}">
-      <span class="record-title">${esc(r.customer)}</span>
-      <span class="record-value">${money(r.value)}</span>
-      <span class="record-sub">${esc(r.rep)} · ${esc(r.source)} · ${fmtDay(day)} ${timeInZone(when, state.tz)}</span>
-      <span class="pill ${r.status}">${r.status}</span></button></li>`;
-  }).join('') : `<li class="empty">${state.records.length ? 'No records match.' : 'No records yet. Add a sale, import a CSV, or load demo data from the ⋯ menu.'}</li>`;
-  $('#moreBtn').hidden = list.length <= state.shown;
-  $('#moreBtn').textContent = `Show more (${intFmt.format(list.length - shown.length)} left)`;
+  $('#invLines').innerHTML = `<table>
+    <thead><tr><th scope="col">Item</th><th scope="col">Qty</th><th scope="col">Rate</th><th scope="col">Amount</th></tr></thead>
+    <tbody>${inv.lines.map((l) => `<tr><th scope="row">${l.item}</th><td>${l.qty}</td><td>${money(l.rate)}</td><td class="${l.amount < 0 ? 'neg' : ''}">${money(l.amount)}</td></tr>`).join('')}</tbody>
+    <tfoot><tr><th scope="row">Balance due</th><td></td><td></td><td>${money(inv.total)}</td></tr></tfoot></table>`;
 
-  const dupes = getDerived().dupes.filter(([a, b]) => !state.dismissedDupes.has(`${a.id}|${b.id}`));
-  const notice = $('#dupeNotice');
-  notice.hidden = dupes.length === 0;
-  if (dupes.length) {
-    const [a] = dupes[0];
-    notice.innerHTML = `${dupes.length} possible duplicate${dupes.length > 1 ? 's' : ''}: same customer, rep, value and status within 10 minutes (e.g. ${esc(a.customer)}, ${money(a.value)}).
-      <button type="button" class="btn btn-ghost" data-dupe="review">Review</button>
-      <button type="button" class="btn btn-ghost" data-dupe="dismiss">Not duplicates</button>`;
-    notice.dataset.ids = JSON.stringify(dupes.map(([x, y]) => `${x.id}|${y.id}`));
+  const msgs = [];
+  if (!locked) {
+    if (r.inProgress) msgs.push('<div class="alert">Week still in progress. You can invoice once Sunday is logged.</div>');
+    if (number === null) msgs.push('<div class="alert">Enter the invoice number. Set "Last invoice #" in Settings and it fills in automatically each week.</div>');
+    for (const p of inv.problems) msgs.push(`<div class="alert">${esc(p)}</div>`);
+    for (const w of inv.warnings) msgs.push(`<div class="alert bad">${esc(w)}</div>`);
+    if (!state.settings.fromName || !state.settings.billName) msgs.push('<div class="alert">Add your invoice details in Settings to print.</div>');
   }
+  $('#invProblems').innerHTML = msgs.join('');
+  $('#markInvoicedBtn').textContent = locked ? 'Undo invoiced' : 'Mark invoiced';
+  $('#markInvoicedBtn').disabled = !locked && (!inv.ready || r.inProgress || number === null);
+  $('#printBtn').disabled = !inv.ready || number === null || !state.settings.fromName || !state.settings.billName;
 }
 
-// ---------------------------------------------------------------- dialog / form
+const MEASURES = {
+  commission: { label: 'Commission (excl. incentive)', fmt: (v) => money(v), compact: (v) => money(v, true) },
+  total: { label: 'Total retail', fmt: (v) => money(v), compact: (v) => money(v, true) },
+  ww: { label: 'Wakawax units', fmt: (v) => `${intFmt.format(v)} WW`, compact: (v) => intFmt.format(v) },
+};
+
+let chartSeries = [];
+function renderChart(t) {
+  const m = state.settings.measure;
+  document.querySelectorAll('[data-measure]').forEach((b) => b.setAttribute('aria-selected', String(b.dataset.measure === m)));
+  const series = weeklySeries(state.days, state.week, 12, calcOpts());
+  chartSeries = series;
+  const el = $('#chart'), readout = $('#chartReadout');
+  if (!series.some((w) => w.logged)) { el.innerHTML = '<div class="empty">Nothing logged in these 12 weeks yet.</div>'; readout.textContent = ''; return; }
+  const vals = series.map((w) => w[m]);
+  const max = Math.max(0, ...vals);
+  const min = Math.min(0, ...vals);
+  const W = 1000, H = 200, span = (max - min) || 1, zeroY = H * (max / span);
+  const slot = W / series.length, gap = slot * 0.25;
+  const currentWe = weekEnd(t);
+  el.innerHTML = `<span class="chart-ymax">${MEASURES[m].compact(max)}</span>
+    <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="${MEASURES[m].label} by week">
+      <line class="grid" x1="0" x2="${W}" y1="${zeroY}" y2="${zeroY}"/>
+      ${series.map((w, i) => {
+        const v = w[m], h = Math.max(Math.abs(v) / span * H, v === 0 ? 2 : 3);
+        const y = v >= 0 ? zeroY - h : zeroY;
+        const cls = ['bar', v === 0 ? 'zero' : '', w.weekEnd === currentWe ? 'partial' : '', w.weekEnd === state.week ? 'current' : ''].filter(Boolean).join(' ');
+        return `<rect class="${cls}" x="${i * slot + gap / 2}" y="${y}" width="${slot - gap}" height="${h}" aria-pressed="${state.selectedBar === i}"/>`;
+      }).join('')}
+    </svg>
+    <div class="chart-axis"><span>w/e ${dayLabel(series[0].weekEnd).slice(4)}</span><span>w/e ${dayLabel(series.at(-1).weekEnd).slice(4)}</span></div>`;
+  const sel = series[state.selectedBar];
+  readout.textContent = sel
+    ? `Week ending ${dayLabel(sel.weekEnd)}: ${MEASURES[m].fmt(sel[m])} · ${sel.daysWorked} day(s) worked${sel.weekEnd === currentWe ? ' · week in progress' : ''}`
+    : `${MEASURES[m].label}. Tap or drag across the bars. A faded bar is the week in progress.`;
+}
+
+function renderInsights(t) {
+  // Complete weeks only, so a part week can't drag the averages down.
+  const curStart = weekStart(t);
+  const from = addDays(curStart, -56);
+  const days = state.days.filter((d) => d.date >= from && d.date < curStart);
+  $('#insRange').textContent = 'last 8 full weeks';
+  if (!days.some((d) => !d.off)) { $('#insights').innerHTML = '<div class="empty">Patterns appear once full weeks are logged.</div>'; return; }
+  const avgs = weekdayAverages(days, calcOpts());
+  const reliable = avgs.filter((a) => a.n >= 3);
+  const best = reliable.length > 1 ? reliable.reduce((a, b) => (b.avg > a.avg ? b : a)) : null;
+  const worst = reliable.length > 1 ? reliable.reduce((a, b) => (b.avg < a.avg ? b : a)) : null;
+  const tot = { total: 0, ww: 0, extras: 0, card: 0, n: 0 };
+  for (const d of days) {
+    if (d.off) continue;
+    const c = calcDay(d, calcOpts());
+    tot.total += c.total; tot.ww += d.ww; tot.extras += c.extras; tot.card += d.card; tot.n++;
+  }
+  const lines = [
+    `<li>Average working day: <strong>${money(Math.round(tot.total / tot.n))}</strong> retail (${tot.n} days).</li>`,
+    tot.ww ? `<li>Extras average <strong>${money(Math.round(tot.extras / tot.ww))}</strong> per Wakawax sold.</li>` : '',
+    tot.total ? `<li>Card is <strong>${pctFmt.format(tot.card / tot.total)}</strong> of takings.</li>` : '',
+    best && worst && best.name !== worst.name ? `<li>Strongest day: <strong>${best.name}</strong> (avg ${money(best.avg)}, ${best.n} days). Weakest: <strong>${worst.name}</strong> (avg ${money(worst.avg)}, ${worst.n} days).</li>` : '',
+  ].join('');
+  $('#insights').innerHTML = `<ul class="insights">${lines}</ul>
+    <div class="table-wrap"><table>
+      <thead><tr><th scope="col">Day</th><th scope="col">Avg retail</th><th scope="col">Days</th></tr></thead>
+      <tbody>${avgs.map((a) => `<tr><th scope="row">${a.name}</th><td>${a.avg === null ? '—' : money(a.avg)}${a.n && a.n < 3 ? '*' : ''}</td><td>${a.n}</td></tr>`).join('')}</tbody>
+    </table></div>
+    ${avgs.some((a) => a.n && a.n < 3) ? '<p class="small muted">* fewer than 3 days: too few to compare.</p>' : ''}`;
+}
+
+// ---------------------------------------------------------------- day form
 
 const dialog = $('#dialog');
 const form = $('#form');
-const fe = form.elements; // never form.<name>: form.id is the element's own id attribute
+const fe = form.elements; // never form.<name>: form.id etc. are the element's own properties
+let editingDate = null;
 
-function openForm(record) {
+function openDialog(d) { if (typeof d.showModal === 'function') d.showModal(); else d.setAttribute('open', ''); }
+function closeDialog(d) { if (typeof d.close === 'function') d.close(); else d.removeAttribute('open'); }
+document.querySelectorAll('dialog').forEach((d) => {
+  d.addEventListener('click', (e) => { if (e.target === d || e.target.closest('[data-close]')) closeDialog(d); });
+});
+
+function openDayForm(date) {
+  const existing = date ? state.days.find((d) => d.date === date) : null;
+  editingDate = existing ? existing.date : null;
   form.reset();
   $('#formError').hidden = true;
-  form.querySelectorAll('[aria-invalid]').forEach((el) => el.removeAttribute('aria-invalid'));
-  const now = Date.now();
-  const r = record || { status: 'won', value: '', createdAt: new Date(now).toISOString(), closedAt: new Date(now).toISOString() };
-  fe.recordId.value = record?.id || '';
-  fe.customer.value = record?.customer || '';
-  fe.rep.value = record?.rep || state.rep || '';
-  fe.source.value = record?.source || state.source || '';
-  fe.status.value = r.status;
-  fe.value.value = record ? minorToDecimalString(record.value) : '';
-  fe.createdDate.value = dateKeyInZone(r.createdAt, state.tz);
-  fe.createdTime.value = timeInZone(r.createdAt, state.tz);
-  const closed = r.closedAt || new Date(now).toISOString();
-  fe.closedDate.value = dateKeyInZone(closed, state.tz);
-  fe.closedTime.value = timeInZone(closed, state.tz);
-  fe.createdDate.max = fe.closedDate.max = dateKeyInZone(now, state.tz);
-  $('#dialogTitle').textContent = record ? 'Edit record' : 'Add sale';
-  $('#deleteBtn').hidden = !record;
-  syncClosedFields();
-  if (typeof dialog.showModal === 'function') dialog.showModal(); else dialog.setAttribute('open', '');
-  fe.customer.focus();
+  fe.date.value = date || today();
+  fe.date.max = today();
+  if (existing) {
+    fe.off.checked = existing.off;
+    fe.ww.value = existing.ww;
+    fe.mf.value = existing.mf;
+    fe.card.value = existing.card ? minorToDecimalString(existing.card) : '';
+    fe.cash.value = existing.cash ? minorToDecimalString(existing.cash) : '';
+    fe.note.value = existing.note;
+  }
+  $('#dialogTitle').textContent = existing ? `Edit ${dayLabel(existing.date)}` : 'Log day';
+  $('#deleteBtn').hidden = !existing;
+  syncOff();
+  openDialog(dialog);
+  if (!existing) fe.ww.select();
 }
 
-function closeForm() {
-  if (typeof dialog.close === 'function') dialog.close(); else dialog.removeAttribute('open');
+function formRaw() {
+  const existing = editingDate ? state.days.find((d) => d.date === editingDate) : null;
+  return {
+    date: fe.date.value, off: fe.off.checked,
+    ww: fe.ww.value, mf: fe.mf.value, card: fe.card.value, cash: fe.cash.value, note: fe.note.value,
+    // An edit keeps the rates the day was logged with; new days use current settings.
+    rates: existing?.rates,
+  };
 }
 
-function syncClosedFields() {
-  const open = fe.status.value === 'open';
-  $('#closedFields').hidden = open;
-  fe.closedDate.required = fe.closedTime.required = !open;
+function syncOff() {
+  $('#salesFields').hidden = fe.off.checked;
+  if (fe.off.checked) { fe.ww.value = '0'; fe.mf.value = '0'; fe.card.value = ''; fe.cash.value = ''; }
+  updatePreview();
 }
+
+function updatePreview() {
+  const card = parseMoneyExpression(fe.card.value);
+  $('#cardHint').textContent = card && card.parts.length > 1
+    ? `${card.parts.length} receipts = ${money(card.total)}`
+    : fe.card.value.trim() && !card ? 'Not understood: use amounts like 45 + 60.50' : 'Type each receipt total; they are added up for you.';
+  const raw = formRaw();
+  if (raw.off) { $('#preview').innerHTML = ''; return; }
+  const n = normalizeDay(raw, { rates: state.settings.rates, today: today() });
+  if (!n.ok) { $('#preview').innerHTML = ''; return; }
+  const c = calcDay(n.day, calcOpts());
+  $('#preview').innerHTML = `
+    <dt>Product value</dt><dd>${money(c.product)}</dd>
+    <dt>Total (card + cash)</dt><dd>${money(c.total)}</dd>
+    <dt>Extras</dt><dd class="${c.extras < 0 ? 'neg' : ''}">${money(c.extras)}</dd>
+    <dt>Commission</dt><dd>${money(c.commission)}</dd>
+    ${c.flags.map((f) => `<div class="alert ${f.level === 'bad' ? 'bad' : ''}">${esc(f.text)}</div>`).join('')}`;
+}
+
+form.addEventListener('input', updatePreview);
+fe.off.addEventListener('change', syncOff);
+form.addEventListener('click', (e) => {
+  const b = e.target.closest('[data-step]');
+  if (!b) return;
+  const input = fe[b.dataset.step];
+  const v = /^\d+$/.test(input.value) ? Number(input.value) : 0;
+  input.value = Math.max(0, v + Number(b.dataset.delta));
+  updatePreview();
+});
+$('#addReceipt').addEventListener('click', () => {
+  // The phone's decimal keypad has no "+", so this button supplies it.
+  const v = fe.card.value.trim().replace(/\+\s*$/, '').trim();
+  fe.card.value = v ? `${v} + ` : '';
+  fe.card.focus();
+});
 
 function formError(msg, field) {
   const el = $('#formError');
   el.textContent = msg;
   el.hidden = false;
-  if (field) { field.setAttribute('aria-invalid', 'true'); field.focus(); }
+  field?.focus();
 }
 
-let saving = false;
 form.addEventListener('submit', (e) => {
   e.preventDefault();
-  if (saving) return; // guard double-tap -> duplicate record
-  form.querySelectorAll('[aria-invalid]').forEach((el) => el.removeAttribute('aria-invalid'));
-  if (!fe.customer.value.trim()) return formError('Customer is required.', fe.customer);
-  if (!fe.value.value.trim()) return formError('Value is required.', fe.value);
-
-  const created = zonedTimeToUtc(fe.createdDate.value, fe.createdTime.value, state.tz);
-  if (created === null) return formError('Enter a valid created date and time.', fe.createdDate);
-  let closed = null;
-  if (fe.status.value !== 'open') {
-    closed = zonedTimeToUtc(fe.closedDate.value, fe.closedTime.value, state.tz);
-    if (closed === null) return formError('Enter a valid closed date and time.', fe.closedDate);
-  }
-  const existing = state.records.find((r) => r.id === fe.recordId.value);
-  const n = normalizeRecord({
-    id: existing?.id || newId(),
-    customer: fe.customer.value,
-    rep: fe.rep.value,
-    source: fe.source.value,
-    status: fe.status.value,
-    value: fe.value.value, // decimal string -> parsed to minor units
-    createdAt: new Date(created).toISOString(),
-    closedAt: closed === null ? null : new Date(closed).toISOString(),
-  }, { tz: state.tz });
+  const raw = formRaw();
+  const n = normalizeDay(raw, { rates: state.settings.rates, today: today() });
   if (!n.ok) {
-    const field = /value/i.test(n.error) ? fe.value : /closed/i.test(n.error) ? fe.closedDate : /created/i.test(n.error) ? fe.createdDate : null;
-    return formError(n.error, field);
+    const f = /wakawax/i.test(n.error) ? fe.ww : /microfibre/i.test(n.error) ? fe.mf : /card/i.test(n.error) ? fe.card : /cash/i.test(n.error) ? fe.cash : /date/i.test(n.error) ? fe.date : null;
+    return formError(n.error, f);
   }
-  saving = true;
-  const next = existing ? state.records.map((r) => (r.id === existing.id ? n.record : r)) : [...state.records, n.record];
-  commit(next, existing ? 'Record updated' : 'Sale added');
-  closeForm();
-  saving = false;
+  const day = n.day;
+  // One entry per date: moving an edit onto another logged date would silently merge two days.
+  const clash = state.days.find((d) => d.date === day.date && d.date !== editingDate);
+  if (clash) return formError(`${dayLabel(day.date)} is already logged. Edit that day instead.`, fe.date);
+  const invoiced = [day.date, editingDate].filter(Boolean).map((d) => weekMeta(weekEnd(d))).find((m) => m.invoicedAt);
+  if (invoiced && !confirm(`This week was already invoiced as #${invoiced.invoiceNumber}. Changing it means the invoice no longer matches. Continue?`)) return;
+  const c = calcDay(day, calcOpts());
+  if (c.flags.some((f) => f.level === 'bad') && !confirm(`${c.flags.map((f) => f.text).join('\n')}\n\nSave anyway?`)) return;
+  state.days = state.days.filter((d) => d.date !== editingDate && d.date !== day.date).concat(day)
+    .sort((a, b) => (a.date < b.date ? -1 : 1));
+  state.week = weekEnd(day.date);
+  closeDialog(dialog);
+  commit(`${dayLabel(day.date)} saved: ${day.off ? 'day off' : `${money(c.total)}, extras ${money(c.extras)}`}`);
 });
 
-fe.status.addEventListener('change', syncClosedFields);
-$('#cancelBtn').addEventListener('click', closeForm);
-$('#closeDialog').addEventListener('click', closeForm);
-dialog.addEventListener('click', (e) => { if (e.target === dialog) closeForm(); }); // tap backdrop
 $('#deleteBtn').addEventListener('click', () => {
-  const id = fe.recordId.value;
-  const rec = state.records.find((r) => r.id === id);
-  if (!rec || !confirm(`Delete ${rec.customer} (${money(rec.value)})? This cannot be undone.`)) return;
-  commit(state.records.filter((r) => r.id !== id), 'Record deleted');
-  closeForm();
+  const d = state.days.find((x) => x.date === editingDate);
+  if (!d) return;
+  if (weekMeta(weekEnd(d.date)).invoicedAt && !confirm('This week was already invoiced. Delete anyway?')) return;
+  if (!confirm(`Delete ${dayLabel(d.date)}? This cannot be undone.`)) return;
+  state.days = state.days.filter((x) => x.date !== d.date);
+  closeDialog(dialog);
+  commit(`${dayLabel(d.date)} deleted`);
 });
 
-// ---------------------------------------------------------------- import / export / menu
+// ---------------------------------------------------------------- invoice actions
+
+$('#incentive').addEventListener('change', (e) => {
+  const v = e.target.value.trim();
+  if (v === '') { setWeekMeta(state.week, { incentive: null }); commit(); return; }
+  const c = parseMoney(v);
+  if (c === null) { showBanner(`Incentive "${v}" isn't a valid amount.`); return; }
+  setWeekMeta(state.week, { incentive: c });
+  commit();
+});
+$('#invNumber').addEventListener('change', (e) => {
+  const v = e.target.value.trim();
+  if (v === '') { setWeekMeta(state.week, { invoiceNumber: null }); commit(); return; }
+  if (!/^\d+$/.test(v) || Number(v) < 1) { showBanner('Invoice number must be a whole number.'); return; }
+  setWeekMeta(state.week, { invoiceNumber: Number(v) });
+  commit();
+});
+
+$('#markInvoicedBtn').addEventListener('click', () => {
+  const { report, inv, meta } = currentInvoice;
+  if (meta.invoicedAt) {
+    if (!confirm(`Undo "invoiced" for invoice #${meta.invoiceNumber}?`)) return;
+    setWeekMeta(report.end, { invoicedAt: null });
+    commit('Marked as not invoiced');
+    return;
+  }
+  const number = Number($('#invNumber').value);
+  if (!Number.isSafeInteger(number) || number < 1) return showBanner('Enter an invoice number first.');
+  const dupe = Object.entries(state.weeks).find(([k, w]) => k !== report.end && w.invoicedAt && w.invoiceNumber === number);
+  if (dupe) return showBanner(`Invoice #${number} was already used for the week ending ${dayLabel(dupe[0])}.`);
+  if (!inv.ready) return;
+  if (inv.warnings.length && !confirm(`${inv.warnings.join('\n')}\n\nMark as invoiced anyway?`)) return;
+  setWeekMeta(report.end, { invoiceNumber: number, invoicedAt: new Date().toISOString() });
+  if (!state.settings.lastInvoice || number > state.settings.lastInvoice) {
+    state.settings.lastInvoice = number;
+    saveSettings(state.settings);
+  }
+  commit(`Invoice #${number} recorded: ${money(inv.total)}`);
+});
+
+$('#printBtn').addEventListener('click', () => {
+  const { report, inv } = currentInvoice;
+  const number = $('#invNumber').value.trim();
+  if (!inv.ready || !number) return showBanner('Fix the items listed under the invoice before printing.');
+  if (inv.warnings.length && !confirm(`${inv.warnings.join('\n')}\n\nPrint anyway?`)) return;
+  buildPrintInvoice(number, invoiceDate(report.end), inv);
+  window.print();
+});
+
+/** Mirrors the fixed reportlab layout (US Letter; positions in points from the top). */
+function buildPrintInvoice(number, date, inv) {
+  const s = state.settings;
+  const at = (top, left, text, extra = '') => `<span class="pi-abs" style="top:${top - 8}pt;left:${left}pt;${extra}">${text}</span>`;
+  const right = (top, x, text, extra = '') => `<span class="pi-abs" style="top:${top - 8}pt;right:${612 - x}pt;${extra}">${text}</span>`;
+  const m = (c) => `${c < 0 ? '-' : ''}$${(Math.abs(c) / 100).toLocaleString('en-AU', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  let rows = '';
+  let top = 247.5;
+  for (const l of inv.lines) {
+    rows += at(top, 42.5, esc(l.item), 'font-weight:bold') + at(top, 371.5, l.qty) + right(top, 491.5, m(l.rate)) + right(top, 566, m(l.amount));
+    top += 17;
+  }
+  $('#printInvoice').innerHTML = `
+    ${at(34.5, 46, esc(s.fromName), 'font-weight:bold')}
+    ${at(46.5, 46, `ABN: ${esc(s.fromAbn)}`)}
+    ${right(50, 573, 'INVOICE', 'font-size:27.5pt;top:22pt')}
+    ${right(68, 570, `# ${esc(number)}`, 'font-size:12pt;color:#777;top:57pt')}
+    ${right(118.5, 461, 'Date:', 'color:#777')}${right(118.5, 566, esc(date))}
+    <div class="pi-box"></div>
+    ${right(142, 461, 'Balance Due:', 'font-weight:bold;font-size:11pt')}${right(142, 566, m(inv.total), 'font-weight:bold;font-size:11pt')}
+    ${at(131.5, 46, 'Bill To:', 'color:#777')}
+    ${at(147.5, 46, esc(s.billName), 'font-weight:bold')}
+    ${at(160, 46, `ABN: ${esc(s.billAbn)}`)}
+    ${at(172, 46, esc(s.billAddress))}
+    <div class="pi-head"></div>
+    ${at(222.5, 42.5, 'Item', 'color:#fff')}${at(222.5, 371.5, 'Quantity', 'color:#fff')}
+    ${right(222.5, 491.5, 'Rate', 'color:#fff')}${right(222.5, 566, 'Amount', 'color:#fff')}
+    ${rows}
+    ${right(364, 461, 'Subtotal:', 'color:#777')}${right(364, 566, m(inv.total))}
+    ${right(385.5, 461, 'Tax (0%):', 'color:#777')}${right(385.5, 566, m(0))}
+    ${right(407.5, 461, 'Total:', 'color:#777')}${right(407.5, 566, m(inv.total))}`;
+}
+
+// ---------------------------------------------------------------- paste summaries
+
+const pasteDialog = $('#pasteDialog');
+let pasteParsed = [];
+
+function renderPastePreview() {
+  pasteParsed = parseSummaries($('#pasteText').value, { today: today(), rates: state.settings.rates });
+  const existing = new Map(state.days.map((d) => [d.date, d]));
+  let conflicts = 0;
+  const rows = pasteParsed.map((p) => {
+    if (p.error) return `<tr class="paste-row"><td>Line ${p.line}</td><td colspan="3" class="neg">${esc(p.error)}</td></tr>`;
+    const prev = existing.get(p.day.date);
+    let status = 'new';
+    if (prev) {
+      const same = prev.ww === p.day.ww && prev.mf === p.day.mf && prev.card === p.day.card && prev.cash === p.day.cash && prev.off === p.day.off;
+      status = same ? 'already logged' : 'differs from logged';
+      if (!same) conflicts++;
+    }
+    const issues = [...p.issues, ...p.calc.flags.map((f) => f.text)];
+    return `<tr class="paste-row"><td>${esc(dayLabel(p.day.date))}</td><td>${p.day.off ? 'off' : `${p.day.ww} WW · ${p.day.mf} MF`}</td><td>${money(p.calc.total)}</td><td>${status}</td></tr>
+      ${issues.length ? `<tr class="paste-row"><td colspan="4"><div class="alert bad">${issues.map(esc).join('<br>')}</div></td></tr>` : ''}`;
+  }).join('');
+  $('#pastePreview').innerHTML = pasteParsed.length ? `<div class="table-wrap"><table><tbody>${rows}</tbody></table></div>` : '';
+  $('#replaceWrap').hidden = conflicts === 0;
+  $('#pasteImport').disabled = !pasteParsed.some((p) => p.day);
+}
+$('#pasteText').addEventListener('input', renderPastePreview);
+$('#pasteBtn').addEventListener('click', () => {
+  closeMenu();
+  $('#pasteText').value = '';
+  $('#pasteReplace').checked = false;
+  renderPastePreview();
+  openDialog(pasteDialog);
+  $('#pasteText').focus();
+});
+$('#pasteForm').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const good = pasteParsed.filter((p) => p.day);
+  const withIssues = good.filter((p) => p.issues.length);
+  if (withIssues.length && !confirm(`${withIssues.length} line(s) don't reconcile (see the red notes). The app takes Cc + Cash as the truth and recalculates extras. Import anyway?`)) return;
+  const res = mergeDays(state.days, good.map((p) => p.raw), { replace: $('#pasteReplace').checked, rates: state.settings.rates, today: today() });
+  state.days = res.days;
+  if (good.length) state.week = weekEnd(good.at(-1).day.date);
+  closeDialog(pasteDialog);
+  commit(importSummary(res));
+});
+
+function importSummary(res) {
+  const parts = [`${res.added} added`];
+  if (res.replaced) parts.push(`${res.replaced} replaced`);
+  if (res.duplicates) parts.push(`${res.duplicates} already logged`);
+  if (res.conflicts.length) parts.push(`${res.conflicts.length} skipped because they differ from what's logged (${res.conflicts.map((c) => dayLabel(c.existing.date)).join(', ')})`);
+  if (res.errors.length) parts.push(`${res.errors.length} rejected`);
+  return parts.join(', ');
+}
+
+// ---------------------------------------------------------------- CSV, demo, clear
 
 function closeMenu() { $('#menu').open = false; }
+document.addEventListener('click', (e) => { const m = $('#menu'); if (m.open && !m.contains(e.target)) closeMenu(); });
+$('.menu-item[tabindex]').addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('#importInput').click(); } });
 
-$('#importInput').addEventListener('change', async (e) => {
-  const file = e.target.files?.[0];
-  e.target.value = ''; // allow re-importing the same file
-  closeMenu();
-  if (!file) return;
-  if (file.size > 10 * 1024 * 1024) return showBanner('File is larger than 10 MB — split it and import in parts.');
-  let text;
-  try { text = await file.text(); } catch { return showBanner('Could not read that file.'); }
-  const { objects, missing } = rowsToObjects(parseCSV(text));
-  if (missing.length) return showBanner(`Import failed: missing required column(s): ${missing.join(', ')}. Expected headers like created_at, status, value, closed_at.`);
-  const res = mergeRecords(state.records, objects, { tz: state.tz });
-  commit(res.records);
-  const parts = [`${res.added} added`, `${res.updated} updated`];
-  if (res.duplicates) parts.push(`${res.duplicates} duplicate${res.duplicates > 1 ? 's' : ''} skipped`);
-  if (res.stale) parts.push(`${res.stale} older version${res.stale > 1 ? 's' : ''} ignored`);
-  if (res.errors.length) {
-    const sample = res.errors.slice(0, 3).map((x) => `row ${x.row}: ${x.error}`).join('; ');
-    showBanner(`Imported: ${parts.join(', ')}. ${res.errors.length} row(s) rejected — ${sample}${res.errors.length > 3 ? '…' : ''}. Dates without a time zone were read as ${state.tz}.`);
-  } else toast(`Imported: ${parts.join(', ')}`);
-});
+const CSV_ALIASES = {
+  date: ['date'],
+  ww: ['wakawax', 'ww'],
+  mf: ['microfibre', 'microfiber', 'mf'],
+  card: ['card', 'cc'],
+  cash: ['cash'],
+  off: ['day off', 'off'],
+  note: ['note', 'notes'],
+};
 
 $('#exportBtn').addEventListener('click', () => {
   closeMenu();
-  const header = ['id', 'customer', 'rep', 'source', 'status', 'value', 'created_at', 'closed_at', 'updated_at'];
-  const rows = [...state.records].sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1)).map((r) => [
-    r.id, r.customer, r.rep, r.source, r.status, minorToDecimalString(r.value), r.createdAt, r.closedAt || '', r.updatedAt,
-  ]);
+  // Column names match the Notion "Wakawax Daily Sales" database.
+  const header = ['Day', 'Date', 'Wakawax', 'Microfibre', 'Card', 'Cash', 'Total', 'Extras', 'Commission', 'Day off', 'Note'];
+  const rows = state.days.map((d) => {
+    const c = calcDay(d);
+    return [dayLabel(d.date), d.date, d.ww, d.mf, minorToDecimalString(d.card), minorToDecimalString(d.cash),
+      minorToDecimalString(c.total), minorToDecimalString(c.extras), minorToDecimalString(c.commission), d.off ? 'yes' : '', d.note];
+  });
   const blob = new Blob(['﻿' + toCSV([header, ...rows])], { type: 'text/csv;charset=utf-8' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
-  a.download = `sales-${dateKeyInZone(Date.now(), state.tz)}.csv`;
-  document.body.append(a);
-  a.click();
-  a.remove();
+  a.download = `wakawax-sales-${today()}.csv`;
+  document.body.append(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 });
 
+$('#importInput').addEventListener('change', async (e) => {
+  const file = e.target.files?.[0];
+  e.target.value = '';
+  closeMenu();
+  if (!file) return;
+  if (file.size > 5 * 1024 * 1024) return showBanner('File is larger than 5 MB.');
+  let text;
+  try { text = await file.text(); } catch { return showBanner('Could not read that file.'); }
+  const { objects, missing } = rowsToObjects(parseCSV(text), CSV_ALIASES, ['date']);
+  if (missing.length) return showBanner('Import failed: the file needs a Date column (YYYY-MM-DD), plus Wakawax, Microfibre, Card and Cash.');
+  const res = mergeDays(state.days, objects, { rates: state.settings.rates, today: today() });
+  state.days = res.days;
+  const msg = importSummary(res);
+  commit();
+  if (res.errors.length || res.conflicts.length) {
+    showBanner(`Import: ${msg}.${res.errors.length ? ` ${res.errors.slice(0, 3).map((x) => `Row ${x.row}: ${x.error}`).join('; ')}` : ''}`);
+  } else toast(`Import: ${msg}`);
+});
+
+function demoDays() {
+  let seed = 7;
+  const rnd = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647; };
+  const out = [];
+  const end = addDays(today(), -1);
+  for (let k = addDays(weekStart(end), -63); k <= end; k = addDays(k, 1)) {
+    const wd = new Date(`${k}T00:00:00Z`).getUTCDay();
+    if (wd === 2 && rnd() < 0.8) { out.push({ date: k, off: true }); continue; }
+    const ww = Math.round(18 + rnd() * 22 + (wd === 6 || wd === 0 ? 10 : 0));
+    const mf = rnd() < 0.4 ? Math.floor(rnd() * 4) : 0;
+    const extras = Math.round((rnd() < 0.08 ? -10 : rnd() * 60) / 5) * 5;
+    const total = ww * 25 + mf * 15 + extras;
+    const cash = Math.round((total * (0.2 + rnd() * 0.3)) / 5) * 5;
+    out.push({ date: k, ww: String(ww), mf: String(mf), card: String(total - cash), cash: String(cash) });
+  }
+  return out;
+}
 $('#demoBtn').addEventListener('click', () => {
   closeMenu();
-  const res = mergeRecords(state.records, demoRecords(), { tz: 'UTC' });
-  commit(res.records, res.added ? `Loaded ${res.added} demo records` : 'Demo data already loaded');
+  // Demo data must never mix with real days.
+  if (state.days.length) return showBanner('Demo data only loads into an empty app, so it can never mix with your real days.');
+  const res = mergeDays([], demoDays(), { rates: state.settings.rates, today: today() });
+  state.days = res.days;
+  commit(`Loaded ${res.added} demo days. Delete all data before logging real days.`);
 });
 
 $('#clearBtn').addEventListener('click', () => {
   closeMenu();
-  if (!state.records.length) return toast('Nothing to delete');
-  if (!confirm(`Delete all ${state.records.length} records from this device? Export first if you need a copy.`)) return;
-  commit([], 'All records deleted');
+  if (!state.days.length && !Object.keys(state.weeks).length) return toast('Nothing to delete');
+  if (!confirm(`Delete all ${state.days.length} logged days and invoice records from this device? Export first if you need a copy.`)) return;
+  state.days = []; state.weeks = {};
+  commit('All data deleted');
 });
 
-document.addEventListener('click', (e) => {
-  const m = $('#menu');
-  if (m.open && !m.contains(e.target)) closeMenu();
+// ---------------------------------------------------------------- settings
+
+const sDialog = $('#settingsDialog');
+const sf = $('#settingsForm').elements;
+$('#settingsBtn').addEventListener('click', () => {
+  closeMenu();
+  const s = state.settings;
+  for (const k of Object.keys(DEFAULT_RATES)) sf[k].value = minorToDecimalString(s.rates[k]);
+  sf.extrasAlert.value = minorToDecimalString(s.extrasAlert);
+  sf.lastInvoice.value = s.lastInvoice ?? '';
+  const zones = [...new Set([s.tz, 'Australia/Sydney', browserTimeZone(), ...COMMON_ZONES])].filter(isValidTimeZone);
+  sf.tz.innerHTML = zones.map((z) => `<option value="${esc(z)}">${esc(z.replace(/_/g, ' '))}</option>`).join('');
+  sf.tz.value = s.tz;
+  for (const k of ['fromName', 'fromAbn', 'billName', 'billAbn', 'billAddress']) sf[k].value = s[k];
+  $('#settingsError').hidden = true;
+  openDialog(sDialog);
 });
-$('.menu-item[tabindex]').addEventListener('keydown', (e) => {
-  if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('#importInput').click(); }
-});
-
-// ---------------------------------------------------------------- filters / interactions
-
-$('#period').addEventListener('change', (e) => {
-  state.period = e.target.value;
-  if (state.period === 'custom' && !state.custom) state.custom = presetRange('30d', state.tz);
-  state.selectedDay = null;
-  persistSettings();
-  scheduleRender();
-});
-
-function onCustomDate() {
-  const r = normalizeRange($('#fromDate').value, $('#toDate').value);
-  if (!r) return; // keep last valid range while the user is mid-edit
-  state.custom = r;
-  state.selectedDay = null;
-  persistSettings();
-  scheduleRender();
-}
-$('#fromDate').addEventListener('change', onCustomDate);
-$('#toDate').addEventListener('change', onCustomDate);
-
-$('#repFilter').addEventListener('change', (e) => { state.rep = e.target.value; state.shown = PAGE; scheduleRender(); });
-$('#sourceFilter').addEventListener('change', (e) => { state.source = e.target.value; state.shown = PAGE; scheduleRender(); });
-$('#tz').addEventListener('change', (e) => {
-  if (!isValidTimeZone(e.target.value)) return;
-  state.tz = e.target.value;
-  persistSettings();
-  scheduleRender();
-});
-$('#currency').addEventListener('change', (e) => { state.currency = e.target.value; persistSettings(); scheduleRender(); });
-
-let searchTimer;
-$('#search').addEventListener('input', (e) => {
-  clearTimeout(searchTimer);
-  searchTimer = setTimeout(() => { state.search = e.target.value; state.shown = PAGE; renderRecords(); }, 120);
-});
-$('#statusFilter').addEventListener('change', (e) => { state.status = e.target.value; state.shown = PAGE; renderRecords(); });
-$('#moreBtn').addEventListener('click', () => { state.shown += PAGE; renderRecords(); });
-$('#addBtn').addEventListener('click', () => openForm(null));
-
-$('#records').addEventListener('click', (e) => {
-  const btn = e.target.closest('.record');
-  if (!btn) return;
-  const rec = state.records.find((r) => r.id === btn.dataset.id);
-  if (rec) openForm(rec);
+$('#settingsForm').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const err = (m) => { $('#settingsError').textContent = m; $('#settingsError').hidden = false; };
+  const rates = {};
+  for (const k of Object.keys(DEFAULT_RATES)) {
+    const v = parseMoney(sf[k].value);
+    if (v === null) return err('Prices and commission rates must be amounts like 25 or 7.50.');
+    rates[k] = v;
+  }
+  const alertAt = parseMoney(sf.extrasAlert.value);
+  if (alertAt === null || alertAt === 0) return err('"Flag extras above" must be an amount above 0.');
+  const li = sf.lastInvoice.value.trim();
+  if (li && !/^\d+$/.test(li)) return err('Last invoice # must be a whole number.');
+  Object.assign(state.settings, {
+    rates, extrasAlert: alertAt, lastInvoice: li ? Number(li) : null, tz: sf.tz.value,
+    fromName: sf.fromName.value.trim(), fromAbn: sf.fromAbn.value.trim(),
+    billName: sf.billName.value.trim(), billAbn: sf.billAbn.value.trim(), billAddress: sf.billAddress.value.trim(),
+  });
+  if (!saveSettings(state.settings)) showBanner('Settings could not be saved on this device.');
+  closeDialog(sDialog);
+  render();
+  toast('Settings saved');
 });
 
-$('.segmented').addEventListener('click', (e) => {
-  const b = e.target.closest('[data-group]');
+// ---------------------------------------------------------------- navigation & chart
+
+$('#addBtn').addEventListener('click', () => {
+  // Default to the first unlogged day of the selected week, else today.
+  const r = weekReport(state.days, state.week, { today: today() });
+  openDayForm(r.missing[0] ?? r.pending[0] ?? today());
+});
+$('#days').addEventListener('click', (e) => {
+  const b = e.target.closest('.day[data-date]');
+  if (b) openDayForm(b.dataset.date);
+});
+$('#prevWeek').addEventListener('click', () => { state.week = addDays(state.week, -7); state.selectedBar = null; render(); });
+$('#nextWeek').addEventListener('click', () => {
+  const next = addDays(state.week, 7);
+  if (next <= weekEnd(today())) { state.week = next; state.selectedBar = null; render(); }
+});
+$('#thisWeekBtn').addEventListener('click', () => { state.week = weekEnd(today()); state.selectedBar = null; render(); });
+
+document.querySelector('.segmented').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-measure]');
   if (!b) return;
-  state.group = b.dataset.group;
-  persistSettings();
-  scheduleRender();
+  state.settings.measure = b.dataset.measure;
+  saveSettings(state.settings);
+  render();
 });
 
-function selectDay(day) {
-  state.selectedDay = state.selectedDay === day ? null : day;
-  scheduleRender();
-}
-// Pick the bar from the pointer's x position rather than requiring a hit on an
-// ~8px-wide bar: on a phone with 30+ days, precise taps are impossible. Dragging
-// a finger across the chart scrubs through days.
+// Pick the bar from the pointer's x position: thin bars are hard to hit on a phone,
+// and dragging a finger across the chart scrubs through weeks.
 let scrubbing = false;
-function dayAtPointer(e) {
+function barAt(e) {
   const svg = $('#chart svg');
-  if (!svg) return null;
-  const groups = svg.querySelectorAll('[data-day]');
+  if (!svg || !chartSeries.length) return null;
   const rect = svg.getBoundingClientRect();
-  const i = Math.floor(((e.clientX - rect.left) / rect.width) * groups.length);
-  return groups[Math.min(Math.max(i, 0), groups.length - 1)]?.dataset.day ?? null;
+  return Math.min(Math.max(Math.floor(((e.clientX - rect.left) / rect.width) * chartSeries.length), 0), chartSeries.length - 1);
 }
 $('#chart').addEventListener('pointerdown', (e) => {
-  const day = dayAtPointer(e);
-  if (!day) return;
+  const i = barAt(e);
+  if (i === null) return;
   scrubbing = e.pointerType !== 'mouse';
-  selectDay(day);
+  state.selectedBar = state.selectedBar === i && !scrubbing ? null : i;
+  scheduleRender();
 });
 $('#chart').addEventListener('pointermove', (e) => {
   if (!scrubbing) return;
-  const day = dayAtPointer(e);
-  if (day && day !== state.selectedDay) { state.selectedDay = day; scheduleRender(); }
+  const i = barAt(e);
+  if (i !== null && i !== state.selectedBar) { state.selectedBar = i; scheduleRender(); }
 });
 ['pointerup', 'pointercancel', 'pointerleave'].forEach((t) => $('#chart').addEventListener(t, () => { scrubbing = false; }));
-$('#chart').addEventListener('keydown', (e) => {
-  if ((e.key === 'Enter' || e.key === ' ') && e.target.closest('[data-day]')) {
-    e.preventDefault();
-    selectDay(e.target.closest('[data-day]').dataset.day);
-  }
-});
-
-$('#dupeNotice').addEventListener('click', (e) => {
-  const action = e.target.dataset.dupe;
-  if (!action) return;
-  const ids = JSON.parse(e.currentTarget.dataset.ids || '[]');
-  if (action === 'dismiss') { ids.forEach((k) => state.dismissedDupes.add(k)); renderRecords(); }
-  if (action === 'review') {
-    const rec = state.records.find((r) => r.id === ids[0].split('|')[1]);
-    if (rec) { $('#search').value = rec.customer; state.search = rec.customer; state.status = ''; $('#statusFilter').value = ''; renderRecords(); }
-  }
-});
 
 // ---------------------------------------------------------------- banner / toast
 
 function showBanner(msg) {
   const b = $('#banner');
-  b.innerHTML = `${esc(msg)} <button type="button" class="btn btn-ghost" aria-label="Dismiss">Dismiss</button>`;
+  b.innerHTML = `${esc(msg)} <button type="button" class="btn btn-ghost">Dismiss</button>`;
   b.hidden = false;
   b.querySelector('button').onclick = () => { b.hidden = true; };
 }
@@ -572,29 +763,22 @@ function toast(msg) {
   t.textContent = msg;
   t.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { t.hidden = true; }, 3000);
+  toastTimer = setTimeout(() => { t.hidden = true; }, 3500);
 }
 
 // ---------------------------------------------------------------- boot
 
-function initControls() {
-  $('#period').innerHTML = Object.entries(PRESETS).map(([k, v]) => `<option value="${k}">${v}</option>`).join('');
-  $('#period').value = state.period;
-  const zones = [...new Set([state.tz, browserTimeZone(), ...COMMON_ZONES])].filter(isValidTimeZone);
-  $('#tz').innerHTML = zones.map((z) => `<option value="${esc(z)}">${esc(z.replace(/_/g, ' '))}${z === browserTimeZone() ? ' (this device)' : ''}</option>`).join('');
-  $('#tz').value = state.tz;
-  $('#currency').innerHTML = CURRENCIES.map((c) => `<option>${c}</option>`).join('');
-  $('#currency').value = state.currency;
-}
-
-// "Today" changes at midnight in the reporting zone; refresh relative ranges.
-let lastToday = dateKeyInZone(Date.now(), state.tz);
+// "Today" rolls over at midnight in the chosen zone; keep "this week" current.
+let lastToday = today();
 setInterval(() => {
-  const t = dateKeyInZone(Date.now(), state.tz);
-  if (t !== lastToday) { lastToday = t; scheduleRender(); }
+  const t = today();
+  if (t !== lastToday) {
+    if (state.week === weekEnd(lastToday)) state.week = weekEnd(t);
+    lastToday = t;
+    scheduleRender();
+  }
 }, 60_000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) scheduleRender(); });
 
-initControls();
 initData();
 render();

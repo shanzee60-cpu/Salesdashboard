@@ -1,194 +1,236 @@
 <!doctype html>
-<html lang="en">
+<html lang="en-AU">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#0f766e">
-  <meta name="description" content="Sales dashboard: revenue, pipeline and conversion.">
-  <title>Sales Dashboard</title>
+  <meta name="description" content="Wakawax daily sales, weekly commission and invoices.">
+  <title>Wakawax Sales</title>
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
   <a class="skip" href="#main">Skip to content</a>
   <header class="topbar">
-    <h1>Sales</h1>
+    <h1>Wakawax</h1>
     <div class="topbar-actions">
       <button type="button" class="btn btn-primary" id="addBtn" aria-haspopup="dialog">
-        <span aria-hidden="true">+</span> Add sale
+        <span aria-hidden="true">+</span> Log day
       </button>
       <details class="menu" id="menu">
         <summary class="btn btn-icon" aria-label="More actions">⋯</summary>
         <div class="menu-panel" role="menu">
+          <button type="button" class="menu-item" role="menuitem" id="pasteBtn">Paste daily summaries</button>
           <label class="menu-item" role="menuitem" tabindex="0">Import CSV
             <input type="file" id="importInput" accept=".csv,text/csv" hidden>
           </label>
           <button type="button" class="menu-item" role="menuitem" id="exportBtn">Export CSV</button>
-          <button type="button" class="menu-item" role="menuitem" id="demoBtn">Load demo data</button>
+          <button type="button" class="menu-item" role="menuitem" id="settingsBtn">Settings</button>
+          <button type="button" class="menu-item" role="menuitem" id="demoBtn">Try with demo data</button>
           <button type="button" class="menu-item danger" role="menuitem" id="clearBtn">Delete all data…</button>
         </div>
       </details>
     </div>
   </header>
 
-  <section class="filters" aria-label="Filters">
-    <div class="field">
-      <label for="period">Period</label>
-      <select id="period"></select>
-    </div>
-    <div class="field custom-range" id="customRange" hidden>
-      <label for="fromDate">From</label>
-      <input type="date" id="fromDate">
-    </div>
-    <div class="field custom-range" hidden>
-      <label for="toDate">To</label>
-      <input type="date" id="toDate">
-    </div>
-    <div class="field">
-      <label for="repFilter">Rep</label>
-      <select id="repFilter"><option value="">All reps</option></select>
-    </div>
-    <div class="field">
-      <label for="sourceFilter">Source</label>
-      <select id="sourceFilter"><option value="">All sources</option></select>
-    </div>
-    <details class="field settings">
-      <summary>Settings</summary>
-      <div class="settings-grid">
-        <div class="field">
-          <label for="tz">Reporting time zone</label>
-          <select id="tz"></select>
-        </div>
-        <div class="field">
-          <label for="currency">Currency</label>
-          <select id="currency"></select>
-        </div>
-      </div>
-    </details>
-  </section>
-
   <main id="main">
     <div id="banner" class="banner" role="status" hidden></div>
 
-    <p class="range-caption" id="rangeCaption"></p>
-
-    <section class="kpis" id="kpis" aria-label="Key metrics"></section>
-
-    <section class="card" aria-labelledby="chartTitle">
-      <div class="card-head">
-        <h2 id="chartTitle">Daily revenue</h2>
-        <span class="muted small">by close date</span>
+    <nav class="week-nav card" aria-label="Choose week">
+      <button type="button" class="btn btn-icon" id="prevWeek" aria-label="Previous week">‹</button>
+      <div class="week-title">
+        <strong id="weekLabel"></strong>
+        <span class="chip" id="weekStatus"></span>
       </div>
-      <div class="chart" id="chart"></div>
-      <p class="chart-readout small" id="chartReadout" aria-live="polite">Tap a bar for details.</p>
+      <button type="button" class="btn btn-icon" id="nextWeek" aria-label="Next week">›</button>
+    </nav>
+    <button type="button" class="btn btn-ghost wide" id="thisWeekBtn" hidden>Back to this week</button>
+
+    <section class="kpis" id="kpis" aria-label="Week totals"></section>
+    <p class="range-caption" id="compareCaption"></p>
+    <div id="weekAlerts" class="alerts"></div>
+
+    <section class="card" aria-labelledby="daysTitle">
+      <div class="card-head"><h2 id="daysTitle">Days</h2><span class="muted small">tap to edit</span></div>
+      <ul class="days" id="days"></ul>
     </section>
 
-    <section class="card" aria-labelledby="breakdownTitle">
-      <div class="card-head">
-        <h2 id="breakdownTitle">Breakdown</h2>
-        <div class="segmented" role="tablist" aria-label="Group by">
-          <button type="button" role="tab" id="tabRep" aria-selected="true" data-group="byRep">Rep</button>
-          <button type="button" role="tab" id="tabSource" aria-selected="false" data-group="bySource">Source</button>
+    <section class="card" aria-labelledby="invTitle">
+      <div class="card-head"><h2 id="invTitle">Invoice</h2><span class="chip" id="invStatus"></span></div>
+      <div class="row-2">
+        <div class="field">
+          <label for="invNumber">Invoice #</label>
+          <input id="invNumber" inputmode="numeric" pattern="[0-9]*" autocomplete="off">
+        </div>
+        <div class="field">
+          <label for="incentive">Incentive this week</label>
+          <input id="incentive" inputmode="decimal" placeholder="Ask / enter" autocomplete="off">
         </div>
       </div>
-      <div class="table-wrap" id="breakdown" role="tabpanel"></div>
+      <p class="small muted" id="invDate"></p>
+      <div class="table-wrap" id="invLines"></div>
+      <div id="invProblems" class="alerts"></div>
+      <div class="btn-row">
+        <button type="button" class="btn" id="printBtn">Print / PDF</button>
+        <button type="button" class="btn btn-primary" id="markInvoicedBtn">Mark invoiced</button>
+      </div>
     </section>
 
-    <section class="card" aria-labelledby="recordsTitle">
+    <section class="card" aria-labelledby="trendTitle">
       <div class="card-head">
-        <h2 id="recordsTitle">Records</h2>
-        <span class="muted small" id="recordsCount"></span>
+        <h2 id="trendTitle">Last 12 weeks</h2>
+        <div class="segmented" role="tablist" aria-label="Chart measure">
+          <button type="button" role="tab" aria-selected="true" data-measure="commission">Commission</button>
+          <button type="button" role="tab" aria-selected="false" data-measure="total">Retail</button>
+          <button type="button" role="tab" aria-selected="false" data-measure="ww">Units</button>
+        </div>
       </div>
-      <div class="records-tools">
-        <label class="sr-only" for="search">Search records</label>
-        <input type="search" id="search" placeholder="Search customer, rep, source…" autocomplete="off">
-        <label class="sr-only" for="statusFilter">Status</label>
-        <select id="statusFilter">
-          <option value="">Any status</option>
-          <option value="open">Open</option>
-          <option value="won">Won</option>
-          <option value="lost">Lost</option>
-        </select>
-      </div>
-      <div id="dupeNotice" class="notice" hidden></div>
-      <ul class="records" id="records"></ul>
-      <button type="button" class="btn btn-ghost wide" id="moreBtn" hidden>Show more</button>
+      <div class="chart" id="chart"></div>
+      <p class="chart-readout small" id="chartReadout" aria-live="polite"></p>
+    </section>
+
+    <section class="card" aria-labelledby="insTitle">
+      <div class="card-head"><h2 id="insTitle">Patterns</h2><span class="muted small" id="insRange"></span></div>
+      <div id="insights"></div>
     </section>
   </main>
 
+  <!-- Log / edit a day -->
   <dialog id="dialog" aria-labelledby="dialogTitle">
     <form id="form" method="dialog" novalidate>
       <header class="dialog-head">
-        <h2 id="dialogTitle">Add sale</h2>
-        <button type="button" class="btn btn-icon" id="closeDialog" aria-label="Close">✕</button>
+        <h2 id="dialogTitle">Log day</h2>
+        <button type="button" class="btn btn-icon" data-close aria-label="Close">✕</button>
       </header>
       <div class="form-body">
-        <input type="hidden" name="recordId">
+        <div class="row-2">
+          <div class="field">
+            <label for="fDate">Date</label>
+            <input type="date" id="fDate" name="date" required>
+          </div>
+          <label class="check">
+            <input type="checkbox" id="fOff" name="off"> Day off
+          </label>
+        </div>
+        <div class="sales-fields" id="salesFields">
+          <div class="row-2">
+            <div class="field">
+              <label for="fWW">Wakawax</label>
+              <div class="stepper">
+                <button type="button" class="btn btn-icon" data-step="ww" data-delta="-1" aria-label="One less Wakawax">−</button>
+                <input id="fWW" name="ww" inputmode="numeric" pattern="[0-9]*" value="0" autocomplete="off">
+                <button type="button" class="btn btn-icon" data-step="ww" data-delta="1" aria-label="One more Wakawax">+</button>
+              </div>
+            </div>
+            <div class="field">
+              <label for="fMF">Microfibre</label>
+              <div class="stepper">
+                <button type="button" class="btn btn-icon" data-step="mf" data-delta="-1" aria-label="One less microfibre">−</button>
+                <input id="fMF" name="mf" inputmode="numeric" pattern="[0-9]*" value="0" autocomplete="off">
+                <button type="button" class="btn btn-icon" data-step="mf" data-delta="1" aria-label="One more microfibre">+</button>
+              </div>
+            </div>
+          </div>
+          <div class="field">
+            <label for="fCard">Card receipts</label>
+            <div class="input-with-btn">
+              <input id="fCard" name="card" inputmode="decimal" placeholder="e.g. 45 + 60 + 25" autocomplete="off">
+              <button type="button" class="btn" id="addReceipt">+ receipt</button>
+            </div>
+            <span class="small muted" id="cardHint">Type each receipt total; they're added up for you.</span>
+          </div>
+          <div class="field">
+            <label for="fCash">Cash</label>
+            <input id="fCash" name="cash" inputmode="decimal" placeholder="0" autocomplete="off">
+          </div>
+        </div>
         <div class="field">
-          <label for="fCustomer">Customer</label>
-          <input id="fCustomer" name="customer" required maxlength="120" autocomplete="off">
+          <label for="fNote">Note (optional)</label>
+          <input id="fNote" name="note" maxlength="200" autocomplete="off">
         </div>
-        <div class="row-2">
-          <div class="field">
-            <label for="fRep">Rep</label>
-            <input id="fRep" name="rep" list="repList" maxlength="120" autocomplete="off" placeholder="Unassigned">
-          </div>
-          <div class="field">
-            <label for="fSource">Source</label>
-            <input id="fSource" name="source" list="sourceList" maxlength="120" autocomplete="off" placeholder="Unknown">
-          </div>
-        </div>
-        <div class="row-2">
-          <div class="field">
-            <label for="fStatus">Status</label>
-            <select id="fStatus" name="status">
-              <option value="won">Won</option>
-              <option value="open">Open</option>
-              <option value="lost">Lost</option>
-            </select>
-          </div>
-          <div class="field">
-            <label for="fValue">Value</label>
-            <input id="fValue" name="value" inputmode="decimal" required placeholder="0.00" autocomplete="off">
-          </div>
-        </div>
-        <fieldset class="row-2">
-          <legend>Lead created <span class="muted small tz-note"></span></legend>
-          <div class="field">
-            <label class="sr-only" for="fCreatedDate">Created date</label>
-            <input type="date" id="fCreatedDate" name="createdDate" required>
-          </div>
-          <div class="field">
-            <label class="sr-only" for="fCreatedTime">Created time</label>
-            <input type="time" id="fCreatedTime" name="createdTime" required>
-          </div>
-        </fieldset>
-        <fieldset class="row-2" id="closedFields">
-          <legend>Closed <span class="muted small tz-note"></span></legend>
-          <div class="field">
-            <label class="sr-only" for="fClosedDate">Closed date</label>
-            <input type="date" id="fClosedDate" name="closedDate">
-          </div>
-          <div class="field">
-            <label class="sr-only" for="fClosedTime">Closed time</label>
-            <input type="time" id="fClosedTime" name="closedTime">
-          </div>
-        </fieldset>
+        <div class="preview" id="preview" aria-live="polite"></div>
         <p class="form-error" id="formError" role="alert" hidden></p>
       </div>
       <footer class="dialog-foot">
         <button type="button" class="btn btn-ghost danger" id="deleteBtn" hidden>Delete</button>
         <span class="spacer"></span>
-        <button type="button" class="btn btn-ghost" id="cancelBtn">Cancel</button>
+        <button type="button" class="btn btn-ghost" data-close>Cancel</button>
         <button type="submit" class="btn btn-primary" id="saveBtn">Save</button>
       </footer>
     </form>
   </dialog>
 
-  <datalist id="repList"></datalist>
-  <datalist id="sourceList"></datalist>
-  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+  <!-- Paste summaries -->
+  <dialog id="pasteDialog" aria-labelledby="pasteTitle">
+    <form id="pasteForm" method="dialog" novalidate>
+      <header class="dialog-head">
+        <h2 id="pasteTitle">Paste daily summaries</h2>
+        <button type="button" class="btn btn-icon" data-close aria-label="Close">✕</button>
+      </header>
+      <div class="form-body">
+        <label for="pasteText" class="small muted">One day per line, in your usual format:<br>
+          <code>Monday 26/10 / Total: 35ww/0MF / Cc: 605 / Cash: 300 / Total retail: 905 / Extra: 30</code></label>
+        <textarea id="pasteText" rows="6" spellcheck="false"></textarea>
+        <div id="pastePreview"></div>
+        <label class="check small" id="replaceWrap" hidden><input type="checkbox" id="pasteReplace"> Replace days that are already logged with different numbers</label>
+      </div>
+      <footer class="dialog-foot">
+        <span class="spacer"></span>
+        <button type="button" class="btn btn-ghost" data-close>Cancel</button>
+        <button type="submit" class="btn btn-primary" id="pasteImport" disabled>Import</button>
+      </footer>
+    </form>
+  </dialog>
 
-  <noscript><p class="banner">This dashboard needs JavaScript enabled.</p></noscript>
+  <!-- Settings -->
+  <dialog id="settingsDialog" aria-labelledby="settingsTitle">
+    <form id="settingsForm" method="dialog" novalidate>
+      <header class="dialog-head">
+        <h2 id="settingsTitle">Settings</h2>
+        <button type="button" class="btn btn-icon" data-close aria-label="Close">✕</button>
+      </header>
+      <div class="form-body">
+        <fieldset>
+          <legend>Prices &amp; commission</legend>
+          <p class="small muted">Changes apply to days you log from now on. Days already logged keep the rates they were logged with.</p>
+          <div class="row-2">
+            <div class="field"><label for="sPriceWW">Wakawax price</label><input id="sPriceWW" name="priceWW" inputmode="decimal"></div>
+            <div class="field"><label for="sPriceMF">Microfibre price</label><input id="sPriceMF" name="priceMF" inputmode="decimal"></div>
+            <div class="field"><label for="sCommWW">Commission / Wakawax</label><input id="sCommWW" name="commWW" inputmode="decimal"></div>
+            <div class="field"><label for="sCommMF">Commission / microfibre</label><input id="sCommMF" name="commMF" inputmode="decimal"></div>
+          </div>
+        </fieldset>
+        <div class="row-2">
+          <div class="field"><label for="sAlert">Flag extras above</label><input id="sAlert" name="extrasAlert" inputmode="decimal"></div>
+          <div class="field"><label for="sLastInv">Last invoice #</label><input id="sLastInv" name="lastInvoice" inputmode="numeric"></div>
+        </div>
+        <div class="field">
+          <label for="sTz">Time zone (decides what "today" is)</label>
+          <select id="sTz" name="tz"></select>
+        </div>
+        <fieldset>
+          <legend>Invoice details</legend>
+          <p class="small muted">Stored only on this device, never in the code.</p>
+          <div class="field"><label for="sName">Your name</label><input id="sName" name="fromName" autocomplete="name"></div>
+          <div class="field"><label for="sAbn">Your ABN</label><input id="sAbn" name="fromAbn" inputmode="numeric"></div>
+          <div class="field"><label for="sBillName">Bill to</label><input id="sBillName" name="billName"></div>
+          <div class="field"><label for="sBillAbn">Bill-to ABN</label><input id="sBillAbn" name="billAbn" inputmode="numeric"></div>
+          <div class="field"><label for="sBillAddr">Bill-to address</label><input id="sBillAddr" name="billAddress"></div>
+        </fieldset>
+        <p class="form-error" id="settingsError" role="alert" hidden></p>
+      </div>
+      <footer class="dialog-foot">
+        <span class="spacer"></span>
+        <button type="button" class="btn btn-ghost" data-close>Cancel</button>
+        <button type="submit" class="btn btn-primary">Save</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- Print-only invoice (fixed layout) -->
+  <section class="print-invoice" id="printInvoice" aria-hidden="true"></section>
+
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+  <noscript><p class="banner">This app needs JavaScript enabled.</p></noscript>
   <script type="module" src="src/app.js"></script>
 </body>
 </html>

@@ -1,54 +1,70 @@
-// Persistence in localStorage, versioned, defensive:
-//  * never throws (private mode / quota / blocked storage all degrade to memory)
+// Persistence in localStorage, versioned and defensive:
+//  * never throws (private mode / quota / blocked storage degrade to memory)
 //  * a corrupt payload is backed up, not wiped
-//  * each stored record is re-validated on load, so a hand-edited or
-//    older-schema payload cannot inject bad data into the metrics
+//  * every stored day is re-validated on load, so hand-edited or older data
+//    can't feed bad numbers into the totals
+//
+// Payload: { version, days: Day[], weeks: { [weekEnd]: { incentive, invoiceNumber, invoicedAt } } }
 
-import { normalizeRecord } from './records.js';
+import { normalizeDay } from './wakawax.js';
+import { isDateKey } from './time.js';
 
 export const SCHEMA_VERSION = 1;
-const DATA_KEY = 'salesdash:data';
-const SETTINGS_KEY = 'salesdash:settings';
+export const DATA_KEY = 'wakawax:data';
+const SETTINGS_KEY = 'wakawax:settings';
 
 function ls() {
   try { return globalThis.localStorage ?? null; } catch { return null; }
 }
 
-export function loadRecords() {
+function cleanWeeks(weeks) {
+  const out = {};
+  if (!weeks || typeof weeks !== 'object') return out;
+  for (const [k, w] of Object.entries(weeks)) {
+    if (!isDateKey(k) || !w || typeof w !== 'object') continue;
+    out[k] = {
+      incentive: Number.isSafeInteger(w.incentive) && w.incentive >= 0 ? w.incentive : null,
+      invoiceNumber: Number.isSafeInteger(w.invoiceNumber) && w.invoiceNumber > 0 ? w.invoiceNumber : null,
+      invoicedAt: typeof w.invoicedAt === 'string' ? w.invoicedAt : null,
+    };
+  }
+  return out;
+}
+
+export function loadData() {
+  const empty = { days: [], weeks: {}, dropped: 0 };
   const store = ls();
-  if (!store) return { records: [], dropped: 0, error: 'Storage unavailable — data will not persist' };
+  if (!store) return { ...empty, error: 'Storage unavailable: data will not be saved on this device' };
   let raw;
-  try { raw = store.getItem(DATA_KEY); } catch { return { records: [], dropped: 0, error: 'Storage unavailable' }; }
-  if (!raw) return { records: [], dropped: 0, error: null };
+  try { raw = store.getItem(DATA_KEY); } catch { return { ...empty, error: 'Storage unavailable' }; }
+  if (!raw) return { ...empty, error: null };
   try {
     const parsed = JSON.parse(raw);
-    const list = Array.isArray(parsed) ? parsed : parsed?.records;
-    if (!Array.isArray(list)) throw new Error('bad shape');
-    const records = [];
+    if (!parsed || !Array.isArray(parsed.days)) throw new Error('bad shape');
+    const days = [];
     const seen = new Set();
     let dropped = 0;
-    for (const r of list) {
-      // Stored timestamps are absolute ISO; validate with an unbounded "now"
-      // so device clock changes can't delete legitimate data.
-      const n = normalizeRecord(r, { tz: 'UTC', now: Number.MAX_SAFE_INTEGER / 2 });
-      if (n.ok && !seen.has(n.record.id)) { seen.add(n.record.id); records.push(n.record); } else dropped++;
+    for (const d of parsed.days) {
+      const n = normalizeDay(d); // no "today" bound: a wrong device clock must not delete real data
+      if (n.ok && !seen.has(n.day.date)) { seen.add(n.day.date); days.push(n.day); } else dropped++;
     }
-    return { records, dropped, error: null };
+    days.sort((a, b) => (a.date < b.date ? -1 : 1));
+    return { days, weeks: cleanWeeks(parsed.weeks), dropped, error: null };
   } catch {
     try { store.setItem(`${DATA_KEY}:corrupt:${Date.now()}`, raw); } catch { /* ignore */ }
-    return { records: [], dropped: 0, error: 'Saved data was unreadable. A backup copy was kept.' };
+    return { ...empty, error: 'Saved data was unreadable. A backup copy was kept.' };
   }
 }
 
-export function saveRecords(records) {
+export function saveData({ days, weeks }) {
   const store = ls();
-  if (!store) return { ok: false, error: 'Storage unavailable — changes are not saved' };
+  if (!store) return { ok: false, error: 'Storage unavailable: changes are not saved' };
   try {
-    store.setItem(DATA_KEY, JSON.stringify({ version: SCHEMA_VERSION, savedAt: new Date().toISOString(), records }));
+    store.setItem(DATA_KEY, JSON.stringify({ version: SCHEMA_VERSION, savedAt: new Date().toISOString(), days, weeks }));
     return { ok: true };
   } catch (e) {
     const quota = e && (e.name === 'QuotaExceededError' || e.code === 22);
-    return { ok: false, error: quota ? 'Storage is full — export your data and clear old records' : 'Could not save' };
+    return { ok: false, error: quota ? 'Storage is full. Export your data to keep a copy.' : 'Could not save' };
   }
 }
 
@@ -57,7 +73,5 @@ export function loadSettings() {
 }
 
 export function saveSettings(s) {
-  try { ls()?.setItem(SETTINGS_KEY, JSON.stringify(s)); } catch { /* non-critical */ }
+  try { ls()?.setItem(SETTINGS_KEY, JSON.stringify(s)); return true; } catch { return false; }
 }
-
-export const DATA_STORAGE_KEY = DATA_KEY;

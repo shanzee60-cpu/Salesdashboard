@@ -1,6 +1,8 @@
-# Sales Dashboard
+# Wakawax Sales
 
-A mobile-first sales dashboard covering revenue, pipeline and conversion. It is plain HTML, CSS and ES modules: no build step and no runtime dependencies. Data is stored in the browser (`localStorage`).
+A mobile-first app for logging Wakawax daily sales, checking each day reconciles, tracking weekly commission and producing the weekly invoice to A&N Universal.
+
+It is plain HTML, CSS and ES modules, with no build step and no dependencies. Data stays in the browser on your device.
 
 ```bash
 npm start        # http://localhost:5173
@@ -8,47 +10,52 @@ npm test         # unit tests (node:test)
 npm run e2e      # browser tests at 360px and 1280px (needs Playwright + Chromium)
 ```
 
-## How the numbers are defined
+## Daily use
 
-Sales dashboards most often mislead by quietly mixing bases. Here each metric states which one it uses.
+- **Log day:** enter Wakawax and microfibre counts (with − / + steppers), card receipts and cash. Type each receipt as you read it off the photo (`45 + 60.50 + 25`), and the **+ receipt** button adds the `+` that the phone's number keypad lacks. While you type, a live preview shows product value, total, extras and commission, with flags.
+- **Paste daily summaries:** paste one or more lines in your usual format and the app checks every line before importing:
+  `Monday 26/10 / Total: 35ww/0MF / Cc: 605 / Cash: 300 / Total retail: 905 / Extra: 30`
+- **Invoice:** pick the week, enter that week's incentive, check the lines, then **Print / PDF** and **Mark invoiced**.
 
-| Metric | Basis | Definition |
-|---|---|---|
-| Revenue | **close date** | Sum of `value` for deals **won** with a close date inside the period |
-| Deals won | close date | Count of those deals |
-| Avg deal size | close date | Revenue ÷ deals won (shows — when there are none) |
-| New leads | **created date** | Leads created inside the period (the *cohort*) |
-| Lead conversion | created date | Cohort won ÷ all cohort leads |
-| Win rate | created date | Cohort won ÷ (cohort won + cohort lost), ignoring leads that are still open |
+## Calculations
 
-- **Conversion never divides "won this period" by "leads this period".** Those are different populations, and that ratio can go above 100%.
-- **Comparisons** are against the immediately preceding period of the same length. Money and counts show a % change; rates show **percentage-point** change (30% → 33% is +3 pts, not +10%). When the previous value is zero, the dashboard shows "no comparison" rather than ∞%.
-- **Immature cohorts.** Recent leads haven't had time to close, so recent conversion always looks worse. The dashboard shows how many cohort leads are still open. If the current cohort has noticeably more open leads than the comparison cohort (more than 10 points), conversion deltas are shown without good/bad colouring and marked with `*`.
-- **Small samples.** Rates based on fewer than 20 leads are flagged, because at that size the differences between reps or sources are mostly noise.
+| | Formula |
+|---|---|
+| Product value | WW × $25 + MF × $15 |
+| Total | Card + Cash |
+| Extras | Total − Product value (derived, never typed in) |
+| Commission | WW × $7 + MF × $3 + Extras |
+| Invoice | Wakawax, Microfiber, Extras and Incentive lines, in that fixed order |
 
-## Time zones
+- The week runs Monday to Sunday. The invoice is dated the Sunday ("Nov 22, 2026") and the number is the last invoice number + 1.
+- **The incentive is entered fresh every week and is never carried over.** $0 is a valid answer, but blank is not.
 
-- Timestamps are stored as UTC ISO strings.
-- Every calendar question ("which day?", "this month?") is answered in the **reporting time zone** chosen in Settings. It defaults to the device's zone, and the choice is remembered. For example, a sale at 23:30 UTC on 31 March counts as April in London.
-- Dates in imported CSVs that carry no offset (`2026-03-01 14:00`) are read in the reporting zone, not the browser's. Ambiguous formats like `03/04/2026` are rejected rather than guessed.
-- DST is handled: a time that doesn't exist because the clocks went forward moves forward, and a time that happens twice when the clocks go back resolves to the earlier one. Day arithmetic is pure calendar maths.
+## Built-in checks
 
-## Data integrity
+- **Reconciliation.** In pasted lines, Cc + Cash must equal "Total retail", and units × price + Extra must equal it too. The weekday name must match the date (e.g. "Friday 28/10" is flagged when 28/10 is a Wednesday).
+- **Per-day flags:**
+  - negative extras (a shortfall)
+  - extras above a threshold you set ($100 by default)
+  - money but no units, or units but no money
+- **No duplicate days.** Each date can be logged once. Re-pasting or re-importing the same days adds nothing. A day whose numbers differ from what's already logged is shown as a conflict and only replaced if you tick "replace".
+- **Invoice gating.** An invoice can't be marked until:
+  - every day of the week is logged or marked as a day off
+  - the incentive has been entered
+  - the invoice number hasn't already been used
 
-- Money is stored as integer pence/cents, so there is no floating-point drift.
-- Validation runs on every entry path (the form, CSV import, and data reloaded from storage):
-  - won/lost deals require a close date, and open deals can't have one
-  - a deal can't close before it was created
-  - no future dates
-  - values can't be negative
-- **Duplicates.** Records are de-duplicated by `id`. Rows without an id get a content fingerprint, so re-importing the same file adds nothing. A row with an existing id replaces the stored one only if its `updated_at` is newer, so stale data never overwrites fresh data. Likely double-entries with different ids (same customer, rep, value and status within 10 minutes) are flagged for review, not deleted automatically.
-- Rep and source names are grouped regardless of case and spacing ("amy " = "Amy").
-- CSV export guards against formula injection (`=`, `+`, `@`).
-- Corrupt stored data is backed up rather than wiped.
-- Changes made in one browser tab are picked up by other open tabs.
+  Negative weekly extras need an explicit confirmation. Editing a week that has already been invoiced warns you that the invoice will no longer match.
+- **Rates are stored with each day.** If a price or commission rate changes in Settings, days already logged keep their old rates, so past extras and commission never change silently.
+- **Fair comparisons.** While a week is in progress, it is compared with the same logged days of last week (Mon–Thu against Mon–Thu, for example). Unit counts show absolute changes (+2) rather than percentages (+200% from 1 to 3). Weekday patterns use full weeks only, show how many days each average is based on, and leave days off out of the average rather than counting them as zeros.
+- **"Today" follows your time zone** (Australia/Sydney by default). Dates are calendar days, so a sale can never drift into the next or previous day.
+
+## Data
+
+- Export CSV uses the same column names as the Notion "Wakawax Daily Sales" database: Day, Date, Wakawax, Microfibre, Card, Cash, Total, Extras, Commission.
+- Import CSV needs a `Date` column (YYYY-MM-DD).
+- Your name, ABN and bill-to details are entered in Settings and **stored only on the device**, never in this repository.
+- Demo data only loads into an empty app, so it can never mix with real days.
 
 ## Known limits
 
-- **Storage ceiling.** `localStorage` holds about 5 MB, which is roughly 20,000 records. Past that, saving fails with a visible "storage full — export" message rather than silently. The next step would be moving to IndexedDB or a backend.
-- **Single user, single device.** There is no sync or authentication yet.
-- **Currencies.** Only GBP, USD and EUR are supported (all two-decimal currencies). The currency is a display setting: records are not converted between currencies.
+- One device and one browser: there is no sync, and clearing browser data deletes the log. **Export a CSV regularly** as a backup.
+- The app doesn't read receipt photos. You type the amounts in.

@@ -43,34 +43,20 @@ export function toCSV(rows) {
   return rows.map((r) => r.map(escapeCell).join(',')).join('\r\n') + '\r\n';
 }
 
-const HEADER_ALIASES = {
-  id: ['id', 'deal id', 'record id', 'lead id'],
-  customer: ['customer', 'client', 'account', 'company', 'name'],
-  rep: ['rep', 'owner', 'salesperson', 'sales rep', 'agent'],
-  source: ['source', 'channel', 'lead source'],
-  createdAt: ['created_at', 'createdat', 'created', 'date', 'lead date', 'created date'],
-  status: ['status', 'stage', 'outcome'],
-  value: ['value', 'amount', 'deal value', 'revenue'],
-  closedAt: ['closed_at', 'closedat', 'closed', 'close date', 'closed date'],
-  updatedAt: ['updated_at', 'updatedat', 'updated', 'modified'],
-};
-
-/** Map header row to canonical field names. Unknown columns are ignored. */
-export function mapHeaders(header) {
+/**
+ * Map header row to canonical field names using an alias table.
+ * Unknown columns are ignored; returns which required fields are missing.
+ */
+export function rowsToObjects(rows, aliases, required = []) {
+  if (!rows.length) return { objects: [], missing: required };
   const map = {};
-  header.forEach((h, i) => {
+  rows[0].forEach((h, i) => {
     const norm = h.trim().toLowerCase().replace(/\s+/g, ' ');
-    for (const [field, aliases] of Object.entries(HEADER_ALIASES)) {
-      if (aliases.includes(norm) && !(field in map)) map[field] = i;
+    for (const [field, list] of Object.entries(aliases)) {
+      if (list.includes(norm) && !(field in map)) map[field] = i;
     }
   });
-  return map;
-}
-
-export function rowsToObjects(rows) {
-  if (!rows.length) return { objects: [], missing: ['createdAt', 'status'] };
-  const map = mapHeaders(rows[0]);
-  const missing = ['createdAt', 'status'].filter((f) => !(f in map));
+  const missing = required.filter((f) => !(f in map));
   const objects = rows.slice(1).map((r, idx) => {
     const o = { _row: idx + 2 }; // 1-based, accounting for header
     for (const [field, i] of Object.entries(map)) o[field] = (r[i] ?? '').trim();
