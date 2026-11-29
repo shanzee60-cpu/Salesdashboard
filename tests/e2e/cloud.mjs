@@ -57,6 +57,7 @@ const waitText = (sel, re) => page.waitForFunction(([s, src]) => new RegExp(src,
 await step('loads existing days from the database', async () => {
   await waitText('#days', /36 WW/);
   await waitText('#days', /4 WW/);
+  await waitText('#syncStatus', /Synced · 2 days/);
 });
 await step('skips and reports unreadable rows', async () => { await waitText('#banner', /1 saved day\(s\) in the database are unreadable/); });
 await step('a new day is written to the database', async () => {

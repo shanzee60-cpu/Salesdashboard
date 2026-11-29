@@ -139,6 +139,8 @@ legend { padding: 0; margin-bottom: 4px; }
   background: var(--surface); border-bottom: 1px solid var(--border);
 }
 .topbar-actions { display: flex; gap: 8px; align-items: center; }
+.brand { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.brand .chip { font-size: .6875rem; padding: 1px 8px; align-self: flex-start; white-space: nowrap; }
 
 .menu { position: relative; }
 .menu > summary { list-style: none; }

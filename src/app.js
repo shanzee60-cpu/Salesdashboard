@@ -42,6 +42,20 @@ const state = {
 const today = () => dateKeyInZone(Date.now(), state.settings.tz);
 const calcOpts = () => ({ extrasAlert: state.settings.extrasAlert });
 state.week = weekEnd(today());
+let weekChosen = false; // true once the person picks a week or logs a day
+
+/**
+ * Open on this week, unless nothing is logged in it yet (e.g. first thing on a
+ * Monday): then open on the latest week that has data, so the app never looks
+ * empty when it isn't. "Back to this week" is one tap away.
+ */
+function pickStartWeek() {
+  if (weekChosen) return;
+  const current = weekEnd(today());
+  const latest = state.days.reduce((m, d) => (d.date > m ? d.date : m), '');
+  const hasCurrent = state.days.some((d) => weekEnd(d.date) === current);
+  state.week = !hasCurrent && latest && weekEnd(latest) < current ? weekEnd(latest) : current;
+}
 
 // ---------------------------------------------------------------- persistence
 
@@ -423,6 +437,7 @@ form.addEventListener('submit', async (e) => {
   state.days = state.days.filter((d) => d.date !== editingDate && d.date !== day.date).concat(day)
     .sort((a, b) => (a.date < b.date ? -1 : 1));
   state.week = weekEnd(day.date);
+  weekChosen = true;
   closeDialog(dialog);
   commit(`${dayLabel(day.date)} saved: ${day.off ? 'day off' : `${money(c.total)}, extras ${money(c.extras)}`}`);
 });
@@ -578,7 +593,7 @@ $('#pasteForm').addEventListener('submit', async (e) => {
   if (withIssues.length && !(await ask(`${withIssues.length} line(s) don't reconcile (see the red notes). The app takes Cc + Cash as the truth and recalculates extras. Import anyway?`))) return;
   const res = mergeDays(state.days, good.map((p) => p.raw), { replace: $('#pasteReplace').checked, rates: state.settings.rates, today: today() });
   state.days = res.days;
-  if (good.length) state.week = weekEnd(good.at(-1).day.date);
+  if (good.length) { state.week = weekEnd(good.at(-1).day.date); weekChosen = true; }
   closeDialog(pasteDialog);
   commit(importSummary(res));
 });
@@ -726,12 +741,12 @@ $('#days').addEventListener('click', (e) => {
   const b = e.target.closest('.day[data-date]');
   if (b) openDayForm(b.dataset.date);
 });
-$('#prevWeek').addEventListener('click', () => { state.week = addDays(state.week, -7); state.selectedBar = null; render(); });
+$('#prevWeek').addEventListener('click', () => { state.week = addDays(state.week, -7); weekChosen = true; state.selectedBar = null; render(); });
 $('#nextWeek').addEventListener('click', () => {
   const next = addDays(state.week, 7);
-  if (next <= weekEnd(today())) { state.week = next; state.selectedBar = null; render(); }
+  if (next <= weekEnd(today())) { state.week = next; weekChosen = true; state.selectedBar = null; render(); }
 });
-$('#thisWeekBtn').addEventListener('click', () => { state.week = weekEnd(today()); state.selectedBar = null; render(); });
+$('#thisWeekBtn').addEventListener('click', () => { state.week = weekEnd(today()); weekChosen = true; state.selectedBar = null; render(); });
 
 document.querySelector('.segmented').addEventListener('click', (e) => {
   const b = e.target.closest('[data-measure]');
@@ -838,10 +853,22 @@ function syncCloud() {
   });
 }
 
+function setSync(text, cls = '') {
+  const el = $('#syncStatus');
+  el.textContent = text;
+  el.className = `chip ${cls}`.trim();
+}
+
 async function connectCloud() {
-  if (typeof window.claude?.use !== 'function') return;
+  // Opened outside claude.ai (e.g. from the repo): data lives on this device only. Say so.
+  if (typeof window.claude?.use !== 'function') { setSync('This device only'); return; }
+  setSync('Connecting…');
   const db = await window.claude.use('db').catch(() => null);
-  if (!db) return;
+  if (!db) {
+    setSync('Not synced', 'warn');
+    showBanner('Your saved sales cannot load in this view. Open the app link in a web browser while signed in to claude.ai. Anything you add here stays on this device only.');
+    return;
+  }
   cloud = db;
   state.days = []; state.weeks = {};
   document.body.classList.add('cloud');
@@ -859,9 +886,11 @@ async function connectCloud() {
     synced.days = new Map(days.map((d) => [d.date, JSON.stringify(d)]));
     if (!snap.metadata.fromCache) { clearTimeout(loading); loaded = true; }
     if (bad) showBanner(`${bad} saved day(s) in the database are unreadable and were skipped.`);
+    pickStartWeek();
     $('#loading').hidden = loaded || days.length > 0;
+    if (loaded || days.length) setSync(`Synced · ${days.length} day${days.length === 1 ? '' : 's'}`, 'good');
     scheduleRender();
-  }, () => { clearTimeout(loading); showBanner('Lost the connection to your saved sales. Reload the page.'); });
+  }, (e) => { clearTimeout(loading); setSync('Not synced', 'warn'); showBanner(`Lost the connection to your saved sales (${e?.code || 'error'}). Reload the page.`); });
   db.collection('weeks').onSnapshot((snap) => {
     const raw = Object.fromEntries(snap.docs.map((d) => [d.id, d.data()]));
     state.weeks = cleanWeeks(raw);
@@ -910,5 +939,6 @@ setInterval(() => {
 document.addEventListener('visibilitychange', () => { if (!document.hidden) scheduleRender(); });
 
 initData();
+pickStartWeek();
 render();
 connectCloud();

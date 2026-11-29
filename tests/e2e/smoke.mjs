@@ -94,7 +94,10 @@ for (const vp of [{ name: 'phone', width: 360, height: 740 }, { name: 'desktop',
   });
 
   await step(`${vp.name}: cannot log the same date twice`, async () => {
-    await page.locator('.day.missing').first().click().catch(() => page.locator('#addBtn').click());
+    // Open an unlogged day in last week (always exists here, whatever weekday today is),
+    // then try to save it under today's date, which is already logged.
+    await page.locator('#prevWeek').click();
+    await page.locator('.day.missing').first().click();
     await page.fill('#fDate', TODAY);
     await page.fill('#fWW', '3');
     await page.fill('#fCard', '75');
@@ -102,6 +105,7 @@ for (const vp of [{ name: 'phone', width: 360, height: 740 }, { name: 'desktop',
     await waitText(page, '#formError', /already logged/);
     await page.locator('#dialog [data-close]').last().click();
     assert.equal(await loggedCount(page), 1);
+    await page.locator('#thisWeekBtn').click();
   });
 
   await step(`${vp.name}: validation blocks bad counts`, async () => {
