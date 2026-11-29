@@ -17,7 +17,7 @@ function ls() {
   try { return globalThis.localStorage ?? null; } catch { return null; }
 }
 
-function cleanWeeks(weeks) {
+export function cleanWeeks(weeks) {
   const out = {};
   if (!weeks || typeof weeks !== 'object') return out;
   for (const [k, w] of Object.entries(weeks)) {

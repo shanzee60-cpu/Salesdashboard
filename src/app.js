@@ -5,7 +5,7 @@ import {
 import { parseCSV, rowsToObjects, toCSV } from './csv.js';
 import { formatMoney, minorToDecimalString, parseMoney, parseMoneyExpression } from './money.js';
 import { COMMON_ZONES, addDays, browserTimeZone, dateKeyInZone, isValidTimeZone } from './time.js';
-import { loadData, saveData, loadSettings, saveSettings, DATA_KEY } from './storage.js';
+import { loadData, saveData, loadSettings, saveSettings, cleanWeeks, DATA_KEY } from './storage.js';
 
 const $ = (sel) => document.querySelector(sel);
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -17,8 +17,8 @@ const pctFmt = new Intl.NumberFormat('en-AU', { style: 'percent', maximumFractio
 
 // ---------------------------------------------------------------- state
 
-function readSettings() {
-  const s = loadSettings();
+function readSettings(s = loadSettings()) {
+  s = s && typeof s === 'object' ? s : {};
   const rates = {};
   for (const k of Object.keys(DEFAULT_RATES)) rates[k] = Number.isSafeInteger(s.rates?.[k]) && s.rates[k] >= 0 ? s.rates[k] : DEFAULT_RATES[k];
   return {
@@ -46,8 +46,11 @@ state.week = weekEnd(today());
 // ---------------------------------------------------------------- persistence
 
 function commit(message) {
-  const res = saveData(state);
-  if (!res.ok) showBanner(res.error);
+  if (cloud) syncCloud();
+  else {
+    const res = saveData(state);
+    if (!res.ok) showBanner(res.error);
+  }
   if (message) toast(message);
   render(); // synchronous: a confirmation must never sit beside stale numbers
 }
@@ -61,7 +64,7 @@ function initData() {
 }
 
 window.addEventListener('storage', (e) => {
-  if (e.key !== DATA_KEY) return;
+  if (cloud || e.key !== DATA_KEY) return;
   const { days, weeks } = loadData();
   state.days = days; state.weeks = weeks;
   toast('Updated from another tab');
@@ -401,7 +404,7 @@ function formError(msg, field) {
   field?.focus();
 }
 
-form.addEventListener('submit', (e) => {
+form.addEventListener('submit', async (e) => {
   e.preventDefault();
   const raw = formRaw();
   const n = normalizeDay(raw, { rates: state.settings.rates, today: today() });
@@ -414,9 +417,9 @@ form.addEventListener('submit', (e) => {
   const clash = state.days.find((d) => d.date === day.date && d.date !== editingDate);
   if (clash) return formError(`${dayLabel(day.date)} is already logged. Edit that day instead.`, fe.date);
   const invoiced = [day.date, editingDate].filter(Boolean).map((d) => weekMeta(weekEnd(d))).find((m) => m.invoicedAt);
-  if (invoiced && !confirm(`This week was already invoiced as #${invoiced.invoiceNumber}. Changing it means the invoice no longer matches. Continue?`)) return;
+  if (invoiced && !(await ask(`This week was already invoiced as #${invoiced.invoiceNumber}. Changing it means the invoice no longer matches. Continue?`))) return;
   const c = calcDay(day, calcOpts());
-  if (c.flags.some((f) => f.level === 'bad') && !confirm(`${c.flags.map((f) => f.text).join('\n')}\n\nSave anyway?`)) return;
+  if (c.flags.some((f) => f.level === 'bad') && !(await ask(`${c.flags.map((f) => f.text).join('\n')}\n\nSave anyway?`))) return;
   state.days = state.days.filter((d) => d.date !== editingDate && d.date !== day.date).concat(day)
     .sort((a, b) => (a.date < b.date ? -1 : 1));
   state.week = weekEnd(day.date);
@@ -424,11 +427,11 @@ form.addEventListener('submit', (e) => {
   commit(`${dayLabel(day.date)} saved: ${day.off ? 'day off' : `${money(c.total)}, extras ${money(c.extras)}`}`);
 });
 
-$('#deleteBtn').addEventListener('click', () => {
+$('#deleteBtn').addEventListener('click', async () => {
   const d = state.days.find((x) => x.date === editingDate);
   if (!d) return;
-  if (weekMeta(weekEnd(d.date)).invoicedAt && !confirm('This week was already invoiced. Delete anyway?')) return;
-  if (!confirm(`Delete ${dayLabel(d.date)}? This cannot be undone.`)) return;
+  if (weekMeta(weekEnd(d.date)).invoicedAt && !(await ask('This week was already invoiced. Delete anyway?'))) return;
+  if (!(await ask(`Delete ${dayLabel(d.date)}? This cannot be undone.`))) return;
   state.days = state.days.filter((x) => x.date !== d.date);
   closeDialog(dialog);
   commit(`${dayLabel(d.date)} deleted`);
@@ -452,10 +455,10 @@ $('#invNumber').addEventListener('change', (e) => {
   commit();
 });
 
-$('#markInvoicedBtn').addEventListener('click', () => {
+$('#markInvoicedBtn').addEventListener('click', async () => {
   const { report, inv, meta } = currentInvoice;
   if (meta.invoicedAt) {
-    if (!confirm(`Undo "invoiced" for invoice #${meta.invoiceNumber}?`)) return;
+    if (!(await ask(`Undo "invoiced" for invoice #${meta.invoiceNumber}?`))) return;
     setWeekMeta(report.end, { invoicedAt: null });
     commit('Marked as not invoiced');
     return;
@@ -465,55 +468,72 @@ $('#markInvoicedBtn').addEventListener('click', () => {
   const dupe = Object.entries(state.weeks).find(([k, w]) => k !== report.end && w.invoicedAt && w.invoiceNumber === number);
   if (dupe) return showBanner(`Invoice #${number} was already used for the week ending ${dayLabel(dupe[0])}.`);
   if (!inv.ready) return;
-  if (inv.warnings.length && !confirm(`${inv.warnings.join('\n')}\n\nMark as invoiced anyway?`)) return;
+  if (inv.warnings.length && !(await ask(`${inv.warnings.join('\n')}\n\nMark as invoiced anyway?`))) return;
   setWeekMeta(report.end, { invoiceNumber: number, invoicedAt: new Date().toISOString() });
   if (!state.settings.lastInvoice || number > state.settings.lastInvoice) {
     state.settings.lastInvoice = number;
-    saveSettings(state.settings);
+    persistSettings();
   }
   commit(`Invoice #${number} recorded: ${money(inv.total)}`);
 });
 
-$('#printBtn').addEventListener('click', () => {
+$('#printBtn').addEventListener('click', async () => {
   const { report, inv } = currentInvoice;
   const number = $('#invNumber').value.trim();
-  if (!inv.ready || !number) return showBanner('Fix the items listed under the invoice before printing.');
-  if (inv.warnings.length && !confirm(`${inv.warnings.join('\n')}\n\nPrint anyway?`)) return;
-  buildPrintInvoice(number, invoiceDate(report.end), inv);
-  window.print();
+  if (!inv.ready || !number) return showBanner('Fix the items listed under the invoice first.');
+  if (inv.warnings.length && !(await ask(`${inv.warnings.join('\n')}\n\nDownload the invoice anyway?`))) return;
+  if (!window.jspdf?.jsPDF) return showBanner('The PDF maker did not load. Check your connection and reload the page.');
+  const blob = invoicePdf(number, invoiceDate(report.end), inv);
+  saveFile(`Invoice-${number}.pdf`, blob);
 });
 
-/** Mirrors the fixed reportlab layout (US Letter; positions in points from the top). */
-function buildPrintInvoice(number, date, inv) {
+/** The fixed invoice layout (US Letter, points from the top), drawn as a real PDF. */
+function invoicePdf(number, date, inv) {
   const s = state.settings;
-  const at = (top, left, text, extra = '') => `<span class="pi-abs" style="top:${top - 8}pt;left:${left}pt;${extra}">${text}</span>`;
-  const right = (top, x, text, extra = '') => `<span class="pi-abs" style="top:${top - 8}pt;right:${612 - x}pt;${extra}">${text}</span>`;
+  const doc = new window.jspdf.jsPDF({ unit: 'pt', format: 'letter' });
+  const DARK = '#333333', GREY = '#777777', BODY = 9.75;
   const m = (c) => `${c < 0 ? '-' : ''}$${(Math.abs(c) / 100).toLocaleString('en-AU', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-  let rows = '';
+  const R = { align: 'right' };
+  doc.setProperties({ title: `Invoice ${number}`, author: s.fromName });
+
+  doc.setTextColor(DARK); doc.setFont('helvetica', 'bold'); doc.setFontSize(BODY);
+  doc.text(s.fromName, 46, 34.5);
+  doc.setFont('helvetica', 'normal'); doc.text(`ABN: ${s.fromAbn}`, 46, 46.5);
+  doc.setFontSize(27.5); doc.text('INVOICE', 573, 50, R);
+  doc.setTextColor(GREY); doc.setFontSize(12); doc.text(`# ${number}`, 570, 68, R);
+
+  doc.setFontSize(BODY); doc.text('Date:', 461, 118.5, R);
+  doc.setTextColor(DARK); doc.text(date, 566, 118.5, R);
+
+  doc.setFillColor('#f4f4f4'); doc.roundedRect(316, 127.5, 269, 25, 4, 4, 'F');
+  doc.setTextColor(DARK); doc.setFont('helvetica', 'bold'); doc.setFontSize(11);
+  doc.text('Balance Due:', 461, 142, R); doc.text(m(inv.total), 566, 142, R);
+
+  doc.setTextColor(GREY); doc.setFont('helvetica', 'normal'); doc.setFontSize(BODY); doc.text('Bill To:', 46, 131.5);
+  doc.setTextColor(DARK); doc.setFont('helvetica', 'bold'); doc.text(s.billName, 46, 147.5);
+  doc.setFont('helvetica', 'normal');
+  doc.text(`ABN: ${s.billAbn}`, 46, 160);
+  doc.text(s.billAddress, 46, 172);
+
+  doc.setFillColor('#3a3a3a'); doc.roundedRect(27.5, 209.5, 554, 20.5, 4, 4, 'F');
+  doc.setDrawColor('#555555'); doc.setLineWidth(0.6);
+  for (const sx of [356, 431.5, 506.5]) doc.line(sx, 209.5, sx, 230);
+  doc.setTextColor('#ffffff');
+  doc.text('Item', 42.5, 222.5); doc.text('Quantity', 371.5, 222.5);
+  doc.text('Rate', 491.5, 222.5, R); doc.text('Amount', 566, 222.5, R);
+
   let top = 247.5;
   for (const l of inv.lines) {
-    rows += at(top, 42.5, esc(l.item), 'font-weight:bold') + at(top, 371.5, l.qty) + right(top, 491.5, m(l.rate)) + right(top, 566, m(l.amount));
+    doc.setTextColor(DARK); doc.setFont('helvetica', 'bold'); doc.text(l.item, 42.5, top);
+    doc.setFont('helvetica', 'normal'); doc.text(String(l.qty), 371.5, top);
+    doc.text(m(l.rate), 491.5, top, R); doc.text(m(l.amount), 566, top, R);
     top += 17;
   }
-  $('#printInvoice').innerHTML = `
-    ${at(34.5, 46, esc(s.fromName), 'font-weight:bold')}
-    ${at(46.5, 46, `ABN: ${esc(s.fromAbn)}`)}
-    ${right(50, 573, 'INVOICE', 'font-size:27.5pt;top:22pt')}
-    ${right(68, 570, `# ${esc(number)}`, 'font-size:12pt;color:#777;top:57pt')}
-    ${right(118.5, 461, 'Date:', 'color:#777')}${right(118.5, 566, esc(date))}
-    <div class="pi-box"></div>
-    ${right(142, 461, 'Balance Due:', 'font-weight:bold;font-size:11pt')}${right(142, 566, m(inv.total), 'font-weight:bold;font-size:11pt')}
-    ${at(131.5, 46, 'Bill To:', 'color:#777')}
-    ${at(147.5, 46, esc(s.billName), 'font-weight:bold')}
-    ${at(160, 46, `ABN: ${esc(s.billAbn)}`)}
-    ${at(172, 46, esc(s.billAddress))}
-    <div class="pi-head"></div>
-    ${at(222.5, 42.5, 'Item', 'color:#fff')}${at(222.5, 371.5, 'Quantity', 'color:#fff')}
-    ${right(222.5, 491.5, 'Rate', 'color:#fff')}${right(222.5, 566, 'Amount', 'color:#fff')}
-    ${rows}
-    ${right(364, 461, 'Subtotal:', 'color:#777')}${right(364, 566, m(inv.total))}
-    ${right(385.5, 461, 'Tax (0%):', 'color:#777')}${right(385.5, 566, m(0))}
-    ${right(407.5, 461, 'Total:', 'color:#777')}${right(407.5, 566, m(inv.total))}`;
+  for (const [label, value, t] of [['Subtotal:', m(inv.total), 364], ['Tax (0%):', m(0), 385.5], ['Total:', m(inv.total), 407.5]]) {
+    doc.setTextColor(GREY); doc.text(label, 461, t, R);
+    doc.setTextColor(DARK); doc.text(value, 566, t, R);
+  }
+  return doc.output('blob');
 }
 
 // ---------------------------------------------------------------- paste summaries
@@ -551,11 +571,11 @@ $('#pasteBtn').addEventListener('click', () => {
   openDialog(pasteDialog);
   $('#pasteText').focus();
 });
-$('#pasteForm').addEventListener('submit', (e) => {
+$('#pasteForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   const good = pasteParsed.filter((p) => p.day);
   const withIssues = good.filter((p) => p.issues.length);
-  if (withIssues.length && !confirm(`${withIssues.length} line(s) don't reconcile (see the red notes). The app takes Cc + Cash as the truth and recalculates extras. Import anyway?`)) return;
+  if (withIssues.length && !(await ask(`${withIssues.length} line(s) don't reconcile (see the red notes). The app takes Cc + Cash as the truth and recalculates extras. Import anyway?`))) return;
   const res = mergeDays(state.days, good.map((p) => p.raw), { replace: $('#pasteReplace').checked, rates: state.settings.rates, today: today() });
   state.days = res.days;
   if (good.length) state.week = weekEnd(good.at(-1).day.date);
@@ -598,11 +618,7 @@ $('#exportBtn').addEventListener('click', () => {
       minorToDecimalString(c.total), minorToDecimalString(c.extras), minorToDecimalString(c.commission), d.off ? 'yes' : '', d.note];
   });
   const blob = new Blob(['﻿' + toCSV([header, ...rows])], { type: 'text/csv;charset=utf-8' });
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = `wakawax-sales-${today()}.csv`;
-  document.body.append(a); a.click(); a.remove();
-  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  saveFile(`wakawax-sales-${today()}.csv`, blob);
 });
 
 $('#importInput').addEventListener('change', async (e) => {
@@ -650,10 +666,10 @@ $('#demoBtn').addEventListener('click', () => {
   commit(`Loaded ${res.added} demo days. Delete all data before logging real days.`);
 });
 
-$('#clearBtn').addEventListener('click', () => {
+$('#clearBtn').addEventListener('click', async () => {
   closeMenu();
   if (!state.days.length && !Object.keys(state.weeks).length) return toast('Nothing to delete');
-  if (!confirm(`Delete all ${state.days.length} logged days and invoice records from this device? Export first if you need a copy.`)) return;
+  if (!(await ask(`Delete all ${state.days.length} logged days and invoice records${cloud ? '' : ' from this device'}? Export first if you need a copy.`, 'Delete all'))) return;
   state.days = []; state.weeks = {};
   commit('All data deleted');
 });
@@ -693,7 +709,7 @@ $('#settingsForm').addEventListener('submit', (e) => {
     fromName: sf.fromName.value.trim(), fromAbn: sf.fromAbn.value.trim(),
     billName: sf.billName.value.trim(), billAbn: sf.billAbn.value.trim(), billAddress: sf.billAddress.value.trim(),
   });
-  if (!saveSettings(state.settings)) showBanner('Settings could not be saved on this device.');
+  persistSettings();
   closeDialog(sDialog);
   render();
   toast('Settings saved');
@@ -721,7 +737,7 @@ document.querySelector('.segmented').addEventListener('click', (e) => {
   const b = e.target.closest('[data-measure]');
   if (!b) return;
   state.settings.measure = b.dataset.measure;
-  saveSettings(state.settings);
+  persistSettings();
   render();
 });
 
@@ -747,6 +763,119 @@ $('#chart').addEventListener('pointermove', (e) => {
   if (i !== null && i !== state.selectedBar) { state.selectedBar = i; scheduleRender(); }
 });
 ['pointerup', 'pointercancel', 'pointerleave'].forEach((t) => $('#chart').addEventListener(t, () => { scrubbing = false; }));
+
+// ---------------------------------------------------------------- confirm, files, settings
+
+const askDialog = $('#askDialog');
+/** In-page confirmation (window.confirm is blocked inside claude.ai pages). */
+function ask(message, okLabel = 'Continue') {
+  return new Promise((resolve) => {
+    $('#askText').textContent = message;
+    $('#askOk').textContent = okLabel;
+    const done = (v) => { askDialog.removeEventListener('close', onClose); closeDialog(askDialog); resolve(v); };
+    const onClose = () => done(false);
+    $('#askOk').onclick = () => done(true);
+    $('#askCancel').onclick = () => done(false);
+    askDialog.addEventListener('close', onClose);
+    openDialog(askDialog);
+    $('#askOk').focus();
+  });
+}
+
+let downloadsApi; // undefined = not looked up yet, null = unavailable
+async function saveFile(filename, blob) {
+  if (downloadsApi === undefined) downloadsApi = typeof window.claude?.use === 'function' ? await window.claude.use('downloads').catch(() => null) : null;
+  if (downloadsApi) {
+    try { await downloadsApi.save({ filename, data: blob }); toast(`Saved ${filename}`); } catch (e) {
+      if (e?.code !== 'declined') showBanner(e?.code === 'host_unavailable' ? 'This app cannot save files. Open the page in a browser to download.' : `Could not save ${filename}.`);
+    }
+    return;
+  }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+function persistSettings() {
+  saveSettings(state.settings);
+  if (cloud) cloud.doc('config/settings').set({ ...state.settings }).catch(() => showBanner('Settings could not be saved online.'));
+}
+
+// ---------------------------------------------------------------- cloud database (claude.ai page)
+//
+// Inside a claude.ai page the data lives in the page's private database, so it
+// is the same on every device and Claude can add each day's figures directly:
+//   days/<YYYY-MM-DD>  { date, ww, mf, card, cash, off, note, rates, updatedAt }  (money in cents)
+//   weeks/<Sunday>     { incentive, invoiceNumber, invoicedAt }
+//   config/settings    { rates, tz, extrasAlert, lastInvoice, ... }
+// Outside claude.ai (opened from the repo) the app keeps using this device's storage.
+
+let cloud = null;
+const synced = { days: new Map(), weeks: new Map() };
+let syncChain = Promise.resolve();
+
+function syncCloud() {
+  const ops = [];
+  const days = new Map(state.days.map((d) => [d.date, JSON.stringify(d)]));
+  for (const [k, v] of days) if (synced.days.get(k) !== v) ops.push(['set', `days/${k}`, v]);
+  for (const k of synced.days.keys()) if (!days.has(k)) ops.push(['del', `days/${k}`]);
+  const weeks = new Map(Object.entries(state.weeks).map(([k, w]) => [k, JSON.stringify(w)]));
+  for (const [k, v] of weeks) if (synced.weeks.get(k) !== v) ops.push(['set', `weeks/${k}`, v]);
+  for (const k of synced.weeks.keys()) if (!weeks.has(k)) ops.push(['del', `weeks/${k}`]);
+  synced.days = days; synced.weeks = weeks; // optimistic; snapshots confirm
+  if (!ops.length) return;
+  syncChain = syncChain.then(async () => {
+    let failed = 0;
+    for (const [op, path, body] of ops) {
+      try { if (op === 'set') await cloud.doc(path).set(JSON.parse(body)); else await cloud.doc(path).delete(); } catch (e) {
+        failed++;
+        if (e?.code === 'quota_exceeded') { showBanner('The online database is full. Export your data and delete old days.'); break; }
+      }
+    }
+    if (failed) showBanner(`${failed} change(s) could not be saved online. Check your connection, then make the change again.`);
+  });
+}
+
+async function connectCloud() {
+  if (typeof window.claude?.use !== 'function') return;
+  const db = await window.claude.use('db').catch(() => null);
+  if (!db) return;
+  cloud = db;
+  state.days = []; state.weeks = {};
+  document.body.classList.add('cloud');
+  const loading = setTimeout(() => showBanner('Your saved sales could not be reached yet. Check your connection.'), 10000);
+  let loaded = false;
+  db.collection('days').onSnapshot((snap) => {
+    let bad = 0;
+    const days = [];
+    for (const doc of snap.docs) {
+      const n = normalizeDay({ ...doc.data(), date: doc.id });
+      if (n.ok) days.push(n.day); else bad++;
+    }
+    days.sort((a, b) => (a.date < b.date ? -1 : 1));
+    state.days = days;
+    synced.days = new Map(days.map((d) => [d.date, JSON.stringify(d)]));
+    if (!snap.metadata.fromCache) { clearTimeout(loading); loaded = true; }
+    if (bad) showBanner(`${bad} saved day(s) in the database are unreadable and were skipped.`);
+    $('#loading').hidden = loaded || days.length > 0;
+    scheduleRender();
+  }, () => { clearTimeout(loading); showBanner('Lost the connection to your saved sales. Reload the page.'); });
+  db.collection('weeks').onSnapshot((snap) => {
+    const raw = Object.fromEntries(snap.docs.map((d) => [d.id, d.data()]));
+    state.weeks = cleanWeeks(raw);
+    synced.weeks = new Map(Object.entries(state.weeks).map(([k, w]) => [k, JSON.stringify(w)]));
+    scheduleRender();
+  }, () => {});
+  db.doc('config/settings').onSnapshot((snap) => {
+    if (!snap.exists) return;
+    const measure = state.settings.measure;
+    state.settings = readSettings(snap.data());
+    state.settings.measure = measure;
+    scheduleRender();
+  }, () => {});
+}
 
 // ---------------------------------------------------------------- banner / toast
 
@@ -782,3 +911,4 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) sche
 
 initData();
 render();
+connectCloud();

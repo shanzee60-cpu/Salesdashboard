@@ -2,12 +2,13 @@
 
 A mobile-first app for logging Wakawax daily sales, checking each day reconciles, tracking weekly commission and producing the weekly invoice to A&N Universal.
 
-It is plain HTML, CSS and ES modules, with no build step and no dependencies. Data stays in the browser on your device.
+It is plain HTML, CSS and ES modules, with no runtime dependencies apart from jsPDF for the invoice PDF. See [Where the data lives](#where-the-data-lives).
 
 ```bash
 npm start        # http://localhost:5173
 npm test         # unit tests (node:test)
 npm run e2e      # browser tests at 360px and 1280px (needs Playwright + Chromium)
+node scripts/build-artifact.mjs   # build the single-file page for claude.ai -> dist/wakawax.html
 ```
 
 ## Daily use
@@ -15,7 +16,7 @@ npm run e2e      # browser tests at 360px and 1280px (needs Playwright + Chromiu
 - **Log day:** enter Wakawax and microfibre counts (with − / + steppers), card receipts and cash. Type each receipt as you read it off the photo (`45 + 60.50 + 25`), and the **+ receipt** button adds the `+` that the phone's number keypad lacks. While you type, a live preview shows product value, total, extras and commission, with flags.
 - **Paste daily summaries:** paste one or more lines in your usual format and the app checks every line before importing:
   `Monday 26/10 / Total: 35ww/0MF / Cc: 605 / Cash: 300 / Total retail: 905 / Extra: 30`
-- **Invoice:** pick the week, enter that week's incentive, check the lines, then **Print / PDF** and **Mark invoiced**.
+- **Invoice:** pick the week, enter that week's incentive, check the lines, then **Download PDF** (the same fixed layout as before) and **Mark invoiced**.
 
 ## Calculations
 
@@ -52,10 +53,22 @@ npm run e2e      # browser tests at 360px and 1280px (needs Playwright + Chromiu
 
 - Export CSV uses the same column names as the Notion "Wakawax Daily Sales" database: Day, Date, Wakawax, Microfibre, Card, Cash, Total, Extras, Commission.
 - Import CSV needs a `Date` column (YYYY-MM-DD).
-- Your name, ABN and bill-to details are entered in Settings and **stored only on the device**, never in this repository.
+- Your name, ABN and bill-to details are entered in Settings and stored with the app's data (the device, or the private page's database), never in this repository.
 - Demo data only loads into an empty app, so it can never mix with real days.
+
+## Where the data lives
+
+The app runs in two places:
+
+- **As a private claude.ai page (the version in daily use).** `node scripts/build-artifact.mjs` builds one self-contained page, published privately on claude.ai. Its data sits in that page's own private database, so it's the same on every device, and Claude can add each day's figures directly. Only the owner (and anyone they make an editor) can read or write it. Layout:
+  - `days/<YYYY-MM-DD>`: `{ date, ww, mf, card, cash, off, note, rates, updatedAt }` (money in **cents**, `rates` in cents: `{ priceWW: 2500, priceMF: 1500, commWW: 700, commMF: 300 }`)
+  - `weeks/<Sunday YYYY-MM-DD>`: `{ incentive, invoiceNumber, invoicedAt }`
+  - `config/settings`: rates, time zone, extras alert, last invoice number, invoice details
+- **Opened straight from this repo** (`npm start`). Data stays in that browser's local storage. Useful for development.
+
+**No sales figures are ever committed to this repository.** The repository is public; the numbers live only in the private page's database.
 
 ## Known limits
 
-- One device and one browser: there is no sync, and clearing browser data deletes the log. **Export a CSV regularly** as a backup.
+- In the claude.ai page, data is synced through the page's database. When opened from the repo, it stays in one browser. Either way, **export a CSV now and then** as a backup.
 - The app doesn't read receipt photos. You type the amounts in.

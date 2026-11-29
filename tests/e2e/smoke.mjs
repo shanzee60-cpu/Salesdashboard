@@ -2,7 +2,13 @@
 // Run: npm run e2e   (uses an installed Playwright + Chromium)
 import { createRequire } from 'node:module';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { start } from '../../scripts/serve.mjs';
+
+const OUT = mkdtempSync(join(tmpdir(), 'wakawax-e2e-'));
 
 // require() resolves a local or globally installed Playwright; bare ESM import only sees local.
 const { chromium } = createRequire(import.meta.url)('playwright');
@@ -42,13 +48,17 @@ async function noHorizontalScroll(page) {
 const loggedCount = (page) => page.evaluate(() => JSON.parse(localStorage.getItem('wakawax:data') || '{"days":[]}').days.length);
 
 for (const vp of [{ name: 'phone', width: 360, height: 740 }, { name: 'desktop', width: 1280, height: 900 }]) {
-  const ctx = await browser.newContext({ viewport: vp, timezoneId: TZ, hasTouch: vp.name === 'phone' });
+  const ctx = await browser.newContext({ viewport: vp, timezoneId: TZ, hasTouch: vp.name === 'phone', acceptDownloads: true });
   const page = await ctx.newPage();
+  page.setDefaultTimeout(5000);
   page.on('pageerror', (e) => errors.push(`[${vp.name}] ${e.message}`));
   page.on('console', (m) => { if (m.type() === 'error') errors.push(`[${vp.name}] console: ${m.text()}`); });
-  page.on('dialog', (d) => d.accept());
+  // Where cdnjs is unreachable (sandboxed CI), serve the same pinned jsPDF build from a local copy.
+  if (process.env.JSPDF_FILE) {
+    await page.route('https://cdnjs.cloudflare.com/**', (r) => r.fulfill({ path: process.env.JSPDF_FILE, contentType: 'text/javascript' }));
+  }
+  page.on('dialog', (d) => { errors.push(`[${vp.name}] native dialog used: ${d.message()}`); d.dismiss(); });
   await page.goto(url);
-  await page.evaluate(() => { window.print = () => { window.__printed = true; }; });
 
   await step(`${vp.name}: empty state renders`, async () => {
     assert.equal(await page.locator('.kpi').count(), 6);
@@ -76,6 +86,9 @@ for (const vp of [{ name: 'phone', width: 360, height: 740 }, { name: 'desktop',
     await page.locator('.day[data-date="' + TODAY + '"]').click();
     await page.fill('#fWW', '11');
     await page.locator('#saveBtn').click();
+    // 11 × $25 = $275 against $270.50 taken: a $4.50 shortfall must be confirmed in-page.
+    await waitText(page, '#askText', /Short by \$4\.50.*Save anyway/);
+    await page.locator('#askOk').click();
     await waitText(page, '#days', /11 WW/);
     assert.equal(await loggedCount(page), 1);
   });
@@ -117,6 +130,8 @@ for (const vp of [{ name: 'phone', width: 360, height: 740 }, { name: 'desktop',
     await waitText(page, '#pastePreview', /already logged/);
     await waitText(page, '#pastePreview', /Extra should be/);
     await page.locator('#pasteImport').click();
+    // Mismatched lines trigger the in-page confirmation (window.confirm is blocked in claude.ai)
+    await page.locator('#askOk').click();
     await waitText(page, '#toast', /0 added/);
     assert.equal(await loggedCount(page), 8);
   });
@@ -143,9 +158,16 @@ for (const vp of [{ name: 'phone', width: 360, height: 740 }, { name: 'desktop',
     await page.locator('#incentive').press('Tab');
     // Hand-checked: 175×$7 + 2×$3 + extras $55 (Mon 10, Fri 20, Sat 25) + $100 incentive
     await waitText(page, '#invLines', /Extras1\$55\.00\$55\.00.*Balance due\$1,386\.00/);
-    await page.locator('#printBtn').click();
-    assert.equal(await page.evaluate(() => window.__printed), true);
-    assert.match(await page.locator('#printInvoice').textContent(), /# 24.*Balance Due:\$1,386\.00/s);
+    const [dl] = await Promise.all([page.waitForEvent('download'), page.locator('#printBtn').click()]);
+    assert.equal(dl.suggestedFilename(), 'Invoice-24.pdf');
+    const pdfPath = `${OUT}/Invoice-24-${vp.name}.pdf`;
+    await dl.saveAs(pdfPath);
+    const text = execFileSync('pdftotext', ['-layout', pdfPath, '-']).toString();
+    assert.match(text, /INVOICE/);
+    assert.match(text, /# 24/);
+    assert.match(text, /Balance Due:\s+\$1,386\.00/);
+    assert.match(text, /Wakawax\s+175\s+\$7\.00\s+\$1,225\.00/);
+    assert.match(text, /Incentive\s+1\s+\$100\.00\s+\$100\.00/);
     await page.locator('#markInvoicedBtn').click();
     await waitText(page, '#weekStatus', /Invoiced #24/);
   });
@@ -166,7 +188,6 @@ for (const vp of [{ name: 'phone', width: 360, height: 740 }, { name: 'desktop',
 
   await step(`${vp.name}: data and invoice persist across reload`, async () => {
     await page.reload();
-    await page.evaluate(() => { window.print = () => {}; });
     if (await page.locator('#thisWeekBtn').isHidden()) await page.locator('#prevWeek').click();
     await waitText(page, '#weekStatus', /Invoiced #24/);
     assert.equal(await loggedCount(page), 8);
