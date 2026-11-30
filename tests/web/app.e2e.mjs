@@ -73,7 +73,7 @@ await step('add a servo of another brand where you are; it is then selected', as
 await step('start shift with station and float', async () => {
   await page.fill('input[name=float]', '50');
   await page.getByRole('button', { name: 'Start shift' }).click();
-  await page.getByRole('link', { name: 'End of day' }).waitFor();
+  await page.locator('#paper').getByRole('heading', { name: "Today's paperwork" }).waitFor();
   const [c] = await calls('start_shift');
   assert.equal(c.args.p_opening_float_cents, 5000);
   assert.equal(c.args.p_station, 'st-1');
@@ -158,10 +158,14 @@ await step('end of day: confirm where, enter card and cash, close; recorded sale
   await page.locator('#numbersCard:not(.locked)').waitFor();
   assert.ok(await page.locator('.counter-val').first().getAttribute('readonly') !== null, 'counts come from recorded sales');
   await page.click('[data-action=eod-close]');
-  await page.locator('#toast').getByText(/card total and cash/i).waitFor();
-  await page.fill('#eodCard', '320');
+  await page.locator('#toast').getByText(/cash taken/i).waitFor();
+  // card total comes from receipts; a card payment without a receipt is added with a reason
+  await page.click('[data-action=eod-manual-card]');
+  await page.fill('#askInput', '320'); await page.click('#askOk');
+  await page.fill('#askInput', 'printer out of paper'); await page.click('#askOk');
+  await page.locator('#cardTotal').getByText('$320.00').waitFor();
   await page.fill('#eodCash', '35');
-  await page.locator('#eodLive').getByText('$355.00').waitFor();
+  await page.locator('#eodLive').getByText('$355.00', { exact: true }).waitFor();
   await page.click('[data-action=eod-close]');
   await page.locator('#askText').getByText(/Close today's shift\?/).waitFor();
   await page.click('#askOk');
@@ -245,17 +249,27 @@ await step('delete a shift, start again, and close with day totals using the cou
   await page.getByRole('heading', { name: "Start today's shift" }).waitFor();
   assert.equal(await page.locator('input[name=float]').inputValue(), '50', 'float remembered from last time');
   await page.getByRole('button', { name: 'Start shift' }).click();
-  await page.goto(page.url().split('#')[0] + '#close');
+  // the paperwork sits on Home while the shift is open
+  await page.locator('#paper').getByRole('heading', { name: "Today's paperwork" }).waitFor();
   await page.getByRole('button', { name: "Yes, that's right" }).click();
   for (let i = 0; i < 3; i++) await page.click('[data-action=eod-inc][data-code=WW]');
   await page.fill('.counter-val[data-code=MF]', '2');
-  await page.fill('#eodCard', '60');
+  // a receipt photo: the amount couldn't be read (no OCR here), so it waits for a check, then counts
+  const jpeg = Buffer.from('/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AKp//2Q==', 'base64');
+  await page.setInputFiles('#eodReceipts', { name: 'receipt.jpg', mimeType: 'image/jpeg', buffer: jpeg });
+  await page.locator('.cardbox form.receipt input[name=amount]').waitFor({ timeout: 15000 });
+  await page.click('[data-action=eod-close]');
+  await page.locator('#toast').getByText(/Check 1 receipt/).waitFor();
+  await page.fill('.cardbox form.receipt input[name=amount]', '60');
+  await page.click('.cardbox [data-action=confirm-receipt]');
+  await page.locator('#cardTotal').getByText('$60.00').waitFor();
   await page.fill('#eodCash', '40');
-  await page.locator('#eodLive').getByText('$95.00').waitFor(); // 3 x 25 + 2 x 10
+  await page.locator('#eodLive').getByText('$95.00', { exact: true }).waitFor(); // 3 x 25 + 2 x 10
   await page.click('[data-action=eod-close]'); await page.click('#askOk');
-  await page.getByRole('heading', { name: 'Daily paperwork' }).waitFor();
+  await page.getByRole('heading', { name: 'Day summary' }).waitFor();
   const c = (await calls('end_of_day')).at(-1);
   assert.deepEqual(c.args.p_units, { WW: 3, MF: 2 });
+  assert.equal(c.args.p_card_cents, 6000, 'card total = confirmed receipts');
   const sh = await page.evaluate(() => window.__mock.db.shifts.filter((x) => x.status !== 'cancelled').at(-1));
   assert.equal(c.args.p_station, sh.station_id, 'closes at the station the shift is at');
 });
@@ -266,7 +280,7 @@ await step('at a servo that is not saved yet, the map finds it, selects it and s
   await page.locator('#geoNote').getByText(/You're at 7-Eleven Riverstone/).waitFor();
   assert.equal(await page.locator('select[name=station]').inputValue(), 'map:0');
   await page.getByRole('button', { name: 'Start shift' }).click();
-  await page.getByRole('link', { name: 'End of day' }).waitFor();
+  await page.locator('#paper').getByRole('heading', { name: "Today's paperwork" }).waitFor();
   const [add] = await calls('add_station');
   assert.equal(add.args.p_name, '7-Eleven Riverstone');
   assert.equal(add.args.p_region, 'NSW');

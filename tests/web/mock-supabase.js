@@ -38,6 +38,11 @@ function recon(shiftId) {
 }
 
 const RPC = {
+  register_receipt: (a) => { const e = db.receipts.find((x) => x.file_sha256 === a.p_file_sha256); if (e) return { id: e.id, duplicate: true };
+    const r = { id: id(), shift_id: a.p_shift, storage_path: a.p_storage_path, file_sha256: a.p_file_sha256, status: 'needs_review', extraction: a.p_extraction, created_at: new Date().toISOString() }; db.receipts.push(r); return { id: r.id, duplicate: false }; },
+  confirm_receipt: (a) => { const r = db.receipts.find((x) => x.id === a.p_receipt); Object.assign(r, { status: 'confirmed', kind: a.p_kind, amount_cents: a.p_amount_cents });
+    if (a.p_kind === 'transaction') db.payments.push({ id: id(), shift_id: r.shift_id, receipt_id: r.id, method: 'card', amount_cents: a.p_is_refund ? -a.p_amount_cents : a.p_amount_cents, source: 'receipt', note: null, voided_at: null }); return {}; },
+  void_payment: (a) => { db.payments.find((x) => x.id === a.p_payment).voided_at = new Date().toISOString(); },
   log_interaction: (a) => { const e = db.interactions.find((x) => x.client_id === a.p_client_id); if (e) return e.id;
     const it = { id: id(), shift_id: a.p_shift, employee_id: ME, kind: a.p_kind, client_id: a.p_client_id, created_at: new Date().toISOString(), voided_at: null }; db.interactions.push(it); return it.id; },
   undo_interaction: (a) => { db.interactions.find((x) => x.id === a.p_id).voided_at = new Date().toISOString(); },

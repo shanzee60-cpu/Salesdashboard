@@ -514,3 +514,11 @@ main:focus, main:focus-visible { outline: none; }
 .src-note i { width: 8px; height: 8px; margin-top: 3px; border-radius: 3px; flex-shrink: 0; background: rgba(51, 194, 122, .45); }
 .bars2.dense .b2:not(.hi):not(.sel) .b2-val { visibility: hidden; }
 .bars2.dense { gap: 4px; }
+
+/* ---- card total from receipts */
+.cardbox { display: grid; gap: var(--sp-3); padding: var(--sp-4); border-radius: var(--r-md); background: var(--s2); border: 1px solid var(--line); }
+.cardbox .cb-total { font-size: 30px; font-weight: 600; letter-spacing: -.035em; line-height: 1; font-variant-numeric: tabular-nums; }
+.cardbox .list li { border-bottom-color: var(--line); } .cardbox .sale { min-height: 52px; padding: 10px 0; }
+.cardbox .receipt { background: var(--s1); }
+.cardbox .file-btn { flex: 1 1 180px; }
+.paper { display: grid; gap: var(--sp-4); }

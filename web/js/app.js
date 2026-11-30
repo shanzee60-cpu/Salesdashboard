@@ -489,27 +489,21 @@ async function renderHome(selDate) {
         <a class="meta-link" href="#${sh.status === 'open' ? 'close' : 'history'}" aria-label="Details">${ICON.arrow}</a>
         <div class="meta right"><span>Servo</span><strong>${esc(st?.name || (sh.legacy ? 'Imported day' : 'Not set'))}</strong></div>
       </div>
-      ${sh.status === 'open' ? `<a class="btn btn-primary btn-xl" href="#close">End of day</a>
-        <button class="link" style="justify-self:center" data-action="delete-shift" data-id="${sh.id}" data-what="shift">Started by mistake? Delete this shift</button>`
+      ${sh.status === 'open' ? `<button class="link" style="justify-self:center" data-action="delete-shift" data-id="${sh.id}" data-what="shift">Started by mistake? Delete this shift</button>`
         : sh.status === 'closed' && isToday ? '<a class="btn btn-xl" href="#close">Day summary &amp; paperwork</a>' : ''}`;
   } else {
     heroBody = '<p class="target-set">No record for this day</p>';
   }
   if (!T.day && !(isToday && !sh)) heroBody += '<button class="link" style="justify-self:center" data-action="set-targets">Set a daily target</button>';
 
-  // metrics
+  // day summary (closed or past days); the open day shows its paperwork instead
   const m = d && worked(d) ? d : null;
-  const conv = m && m.approaches ? (m.sales ?? 0) / m.approaches : null;
-  const perHour = m?.hours ? m.bottles / m.hours : null;
-  const metrics = `<div class="metrics">
-    <div class="metric lead"><span class="m-label">Revenue</span><strong class="m-value">${m ? moneyShort(revenue) : '—'}</strong>
-      <span class="m-sub">${m && avg.takenDays ? `${delta(revenue, avg.taken / avg.takenDays)} vs 30-day avg` : m?.taken == null && m ? 'product value, before card & cash' : 'no sales yet'}</span>
-      <span class="m-sub faint">${m ? `Commission ${money(m.commission)}${m.extras ? ` · extras ${signedMoney(m.extras)}` : ''}` : ''}</span></div>
-    <div class="metric"><span class="m-label">Sales</span>${m && m.sales !== null ? `<strong class="m-value">${m.sales}</strong><span class="m-sub">recorded one by one</span>` : `<strong class="m-value na">—</strong><span class="m-sub">${m ? 'entered as a day total' : 'none yet'}</span>`}</div>
-    <div class="metric"><span class="m-label">Conversion</span>${conv !== null ? `<strong class="m-value">${pctTxt(conv)}</strong><span class="m-sub">${m.sales} of ${m.approaches} approaches</span>` : '<strong class="m-value na">—</strong><span class="m-sub">log approaches to see it</span>'}</div>
-    <div class="metric span"><div style="display:grid;gap:4px"><span class="m-label">Bottles per hour</span><span class="m-sub">${perHour !== null ? `${m.hours.toFixed(1)} h on shift` : 'needs a shift timed in the app'}</span></div>
-      <strong class="m-value ${perHour === null ? 'na' : ''}">${perHour !== null ? perHour.toFixed(1) : '—'}</strong></div>
-  </div>`;
+  const summary = m && sh?.status !== 'open' ? `<section class="card"><div class="row-between"><h2>Day summary</h2><span class="faint small">${isToday ? 'Today' : dayLabel(sel)}</span></div>
+      <div class="compare"><div><span class="c-label">Taken</span><span class="c-value">${m.taken != null ? moneyShort(m.taken) : '—'}</span></div>
+        <div><span class="c-label">Extras</span><span class="c-value ${m.extras > 0 ? 'up' : m.extras < 0 ? 'down' : ''}">${m.extras != null ? (m.extras >= 0 ? '+' : '−') + moneyShort(Math.abs(m.extras)) : '—'}</span></div>
+        <div><span class="c-label">Commission</span><span class="c-value">${moneyShort(m.commission)}</span></div></div>
+      <p class="faint small">${S.products.map((p) => `${m.units[p.code] || 0} ${esc(p.name)}`).join(' · ')} · product value ${moneyShort(m.value)}${avg.takenDays && m.taken != null ? ` · ${delta(m.taken, avg.taken / avg.takenDays)} vs 30-day avg` : ''}</p>
+      ${isToday && sh?.status === 'closed' ? '<a class="btn" href="#close">Paperwork &amp; Google Form</a>' : ''}</section>` : '';
 
   const top = insights({ days, today, targets: T, stationName: (id) => S.stations.find((s) => s.id === id)?.name || 'Unknown' })[0];
   const notes = S.notifications.map((n) => `<li class="notif"><div><strong>${esc(n.title)}</strong>${n.body ? `<span class="muted small">${esc(n.body)}</span>` : ''}</div>
@@ -528,22 +522,10 @@ async function renderHome(selDate) {
     </section>
     ${top && isToday ? `<a class="insight-hero ${top.tone}" href="#insights" style="text-decoration:none;color:inherit"><span class="ih-mark"></span><div><strong>${esc(top.title)}</strong><p>${esc(top.body)}</p></div></a>` : ''}
     ${notes ? `<section class="card"><h2>Needs attention</h2><ul class="list">${notes}</ul></section>` : ''}
-    <section class="section"><div class="section-head"><h2>Performance</h2><span class="faint small">${isToday ? 'Today' : dayLabel(sel)}</span></div>${metrics}</section>
-    <section class="card"><div class="row-between"><h2>Activity by hour</h2>${m?.timed ? `<span class="faint small">bottles</span>` : ''}</div><div id="hourly"></div></section>
-    <section class="card"><div class="row-between"><h2>Sales funnel</h2><a class="link" href="#log">Log</a></div>
-      ${m && (m.approaches || m.demos) ? funnel([{ label: 'Approached', value: m.approaches }, { label: 'Demos', value: m.demos }, { label: 'Sales', value: m.sales ?? 0 }, { label: 'Bottles', value: m.bottles }])
-        : `<p class="muted small">Tap <strong>Approached</strong> and <strong>Demo</strong> on the Log tab as you work. Your funnel and conversion rate build from those taps.</p>`}</section>
+    ${isToday && sh?.status === 'open' ? '<div id="paper" class="paper"></div>' : summary}
     <div class="shortcuts"><a class="shortcut" href="#invoices">${icon('doc')}<span>Invoices</span></a><a class="shortcut" href="#history">${icon('clock')}<span>History</span></a><a class="shortcut" href="#receipts">${icon('receipt')}<span>Receipts</span></a></div>`;
 
-  const hourly = $('#hourly');
-  if (m?.timed) {
-    const used = m.hourly.map((h, i) => ({ i, ...h })).filter((h) => h.bottles || h.approaches);
-    const from = Math.max(0, Math.min(8, used[0].i - 1)); const to = Math.min(23, Math.max(18, used.at(-1).i + 1));
-    const pts = []; for (let h = from; h <= to; h++) { const x = m.hourly[h]; pts.push({ x: hourName(h), y: x.bottles, showX: (h - from) % 3 === 0, tip: `<b>${x.bottles} bottle${x.bottles === 1 ? '' : 's'}</b><br>${hourName(h)}–${hourName(h + 1)}${x.approaches ? ` · ${x.approaches} approached` : ''}` }); }
-    areaChart(hourly, pts, { height: 140 });
-  } else {
-    hourly.innerHTML = `<p class="muted small">${m ? 'This day was entered as one total, so there is no hour-by-hour detail. Recording sales on the Log tab as they happen fills this in.' : 'Sales you record on the Log tab appear here hour by hour.'}</p>`;
-  }
+  if (isToday && sh?.status === 'open') await renderClose();
   const f = $('#startForm');
   if (f) locateStations(f);
   if (f) f.onsubmit = async (e) => {
@@ -788,7 +770,12 @@ async function handleReceiptFiles(files) {
       const item = { shiftId: S.shift.id, orgId: S.org.id, employeeId: S.me.id, blob, sha256, ocr };
       try {
         const res = await uploadReceipt(item);
-        row.textContent = res.duplicate ? `${file.name}: already uploaded before (duplicate ignored)` : `${file.name}: uploaded`;
+        const x = ocr?.extraction;
+        if (!res.duplicate && x?.amount_cents && !x.uncertain && x.kind !== 'settlement') {
+          // Clear read: count it straight away (it can still be removed). Unclear ones wait for a check.
+          const c = await rpc('confirm_receipt', { p_receipt: res.id, p_kind: 'transaction', p_amount_cents: x.amount_cents, p_is_refund: !!x.is_refund, p_provider: x.provider || null, p_txn_ref: x.txn_ref || null }).catch(() => null);
+          row.textContent = c && !c.duplicate ? `${file.name}: ${money(x.amount_cents)} added` : `${file.name}: uploaded, check the amount`;
+        } else row.textContent = res.duplicate ? `${file.name}: already uploaded before (duplicate ignored)` : `${file.name}: uploaded, check the amount`;
       } catch (e) {
         if (!e.offline) throw e;
         await queueUpload(item);
@@ -796,31 +783,66 @@ async function handleReceiptFiles(files) {
       }
     } catch (e) { row.textContent = `${file.name}: ${e.message}`; row.className = 'flag bad'; }
   }
-  renderReceipts();
+  await refreshReceipts();
+}
+
+const onHome = () => (location.hash.slice(1) || 'home').split('?')[0] === 'home';
+/** After a receipt/payment change, refresh whichever screen shows receipts. */
+async function refreshReceipts() {
+  await loadShift();
+  if ((location.hash.slice(1) || 'home').startsWith('receipts')) return renderReceipts();
+  return renderClose();
 }
 
 // ---------------------------------------------------------------- CLOSE
+/** End-of-day paperwork. On Home it renders inside #paper; on #close it fills the screen. */
 async function renderClose() {
-  if (!S.shift || S.shift.status === 'day_off') { view.innerHTML = `<section class="card"><h2>No shift today</h2><a class="btn btn-primary btn-lg" href="#home">Go to Home</a></section>`; return; }
+  const root = onHome() && $('#paper') ? $('#paper') : view;
+  const inHome = root !== view;
+  if (!S.shift || S.shift.status === 'day_off') { root.innerHTML = inHome ? '' : `<section class="card"><h2>No shift today</h2><a class="btn btn-primary btn-lg" href="#home">Go to Home</a></section>`; return; }
   const sh = S.shift; const r = S.recon; const open = sh.status === 'open';
   if (!open) {
+    if (inHome) { renderHome(); return; }
     const [job] = await select('submission_jobs', (q) => q.eq('shift_id', sh.id));
-    view.innerHTML = `<section class="card"><div class="row-between"><h2>Shift summary</h2><span class="chip good">Closed</span></div>${reconSummary(r)}
+    root.innerHTML = `<section class="card"><div class="row-between"><h2>Shift summary</h2><span class="chip good">Closed</span></div>${reconSummary(r)}
       ${isManager() ? `<button class="btn btn-ghost" data-action="delete-shift" data-id="${sh.id}" data-what="closed shift">Delete this shift</button>` : ''}</section>
       ${paperworkCard(job)}`;
     return;
   }
-  const moves = await select('cash_movements', (q) => q.eq('shift_id', sh.id).is('voided_at', null).order('created_at'));
+  const [moves, receipts, pays] = await Promise.all([
+    select('cash_movements', (q) => q.eq('shift_id', sh.id).is('voided_at', null).order('created_at')),
+    select('receipts', (q) => q.eq('shift_id', sh.id).order('created_at', { ascending: false })),
+    select('payments', (q) => q.eq('shift_id', sh.id).is('voided_at', null)),
+  ]);
+  const cardPays = pays.filter((p) => p.method === 'card' && p.note !== 'End-of-day card total');
+  const cardTotal = cardPays.reduce((t, p) => t + p.amount_cents, 0);
+  const toCheck = receipts.filter((x) => x.status === 'needs_review' || x.status === 'uploaded');
+  const queued = (await pendingUploads().catch(() => [])).filter((u) => u.shiftId === sh.id);
   const ledger = S.sales.some((x) => !x.voided_at && x.kind !== 'aggregate');
   const agg = S.sales.find((x) => !x.voided_at && x.kind === 'aggregate');
   const E = S.eod && S.eod.shift === sh.id ? S.eod : (S.eod = {
     shift: sh.id, station: sh.station_id, confirmed: false,
     units: Object.fromEntries(S.products.map((p) => [p.code, r?.units?.[p.code] ?? 0])),
-    card: agg || ledger ? (r?.card_cents ?? 0) : null, cash: agg || ledger ? (r?.cash_sales_cents ?? null) : null,
+    card: 0, cash: agg || ledger ? (r?.cash_sales_cents ?? null) : null,
   });
+  E.card = cardTotal; E.toCheck = toCheck.length + queued.length;
+  if (ledger || agg) E.units = Object.fromEntries(S.products.map((p) => [p.code, r?.units?.[p.code] ?? 0])); // recorded sales: always the live counts
   const st = S.stations.find((x) => x.id === E.station);
-  view.innerHTML = `
-    <section class="card eod-head"><div class="row-between"><h2>End of day</h2><span class="chip">${longDate(sh.business_date)}</span></div>
+  const rcptRow = (p) => { const rc = receipts.find((x) => x.id === p.receipt_id);
+    return `<li class="sale"><div><strong>${money(p.amount_cents)}</strong><span class="faint small">${rc ? `Receipt${rc.provider ? ` · ${esc(rc.provider)}` : ''}${rc.txn_ref ? ` · ref ${esc(rc.txn_ref)}` : ''}` : `No receipt · ${esc(p.note || '')}`}</span></div>
+      <div class="sale-right">${rc ? `<button class="btn btn-sm btn-ghost" data-action="view-receipt" data-path="${esc(rc.storage_path)}">Photo</button>` : ''}<button class="btn btn-sm btn-ghost" data-action="void-payment" data-id="${p.id}" aria-label="Remove ${money(p.amount_cents)}">Remove</button></div></li>`; };
+  const cardBox = `<div class="cardbox">
+      <div class="row-between"><span class="field" style="margin:0">Card total</span><span class="faint small">${cardPays.length ? `${cardPays.length} receipt${cardPays.length === 1 ? '' : 's'}` : 'add your EFTPOS receipts'}</span></div>
+      <strong class="cb-total" id="cardTotal">${money(cardTotal)}</strong>
+      ${cardPays.length ? `<ul class="list">${cardPays.map(rcptRow).join('')}</ul>` : ''}
+      ${toCheck.length ? `<div class="stack"><p class="flag warn">Check ${toCheck.length === 1 ? 'this receipt' : `these ${toCheck.length} receipts`}: the amount couldn't be read for sure.</p>${toCheck.map(receiptReview).join('')}</div>` : ''}
+      ${queued.length ? `<p class="flag warn">${queued.length} photo(s) waiting for signal to upload.</p>` : ''}
+      <div id="uploadProgress" class="stack"></div>
+      <div class="btn-row"><label class="btn file-btn">+ Add receipt photos<input id="eodReceipts" type="file" accept="image/*" multiple hidden></label>
+        <button type="button" class="btn btn-ghost" data-action="eod-manual-card">No receipt?</button></div>
+    </div>`;
+  root.innerHTML = `
+    <section class="card eod-head"><div class="row-between"><h2>${inHome ? "Today's paperwork" : 'End of day'}</h2><span class="chip">${longDate(sh.business_date)}</span></div>
       <ol class="steps"><li class="${E.confirmed ? 'done' : 'now'}">Where</li><li class="${E.confirmed ? 'now' : ''}">Numbers</li><li>Close</li></ol></section>
 
     <section class="card step-card ${E.confirmed ? 'collapsed' : ''}" id="whereCard">
@@ -840,8 +862,8 @@ async function renderClose() {
         <div class="counter-ctl"><button type="button" class="round" data-action="eod-dec" data-code="${p.code}" aria-label="One less ${esc(p.name)}" ${ledger ? 'disabled' : ''}>−</button>
         <input class="counter-val" inputmode="numeric" data-code="${p.code}" value="${E.units[p.code] || 0}" aria-label="${esc(p.name)} sold" ${ledger ? 'readonly' : ''}>
         <button type="button" class="round" data-action="eod-inc" data-code="${p.code}" aria-label="One more ${esc(p.name)}" ${ledger ? 'disabled' : ''}>+</button></div></div>`).join('')}</div>
-      <div class="row-2"><label class="field">Card total<input id="eodCard" inputmode="decimal" placeholder="0.00" value="${E.card === null ? '' : (E.card / 100).toFixed(2)}"></label>
-        <label class="field">Cash taken<input id="eodCash" inputmode="decimal" placeholder="0.00" value="${E.cash === null ? '' : (E.cash / 100).toFixed(2)}"></label></div>
+      ${cardBox}
+      <label class="field">Cash taken<input id="eodCash" inputmode="decimal" placeholder="0.00" value="${E.cash === null ? '' : (E.cash / 100).toFixed(2)}"></label>
       <p class="muted small" style="margin:-6px 0 0">Cash taken = cash from sales only, not your float${sh.opening_float_cents ? ` (${money(sh.opening_float_cents)})` : ''}.</p>
       <div class="live" id="eodLive"></div>
       <details class="more"><summary>Float, handovers &amp; expenses</summary>
@@ -865,9 +887,8 @@ async function renderClose() {
     </section>`;
 
   const readNumbers = () => {
-    view.querySelectorAll('.counter-val').forEach((i) => { const n = parseInt(i.value, 10); E.units[i.dataset.code] = Number.isFinite(n) && n >= 0 ? Math.min(n, 1000) : 0; });
-    const c = $('#eodCard').value.trim(); const k = $('#eodCash').value.trim();
-    E.card = c ? parseMoney(c) : null; E.cash = k ? parseMoney(k) : null;
+    root.querySelectorAll('.counter-val').forEach((i) => { const n = parseInt(i.value, 10); E.units[i.dataset.code] = Number.isFinite(n) && n >= 0 ? Math.min(n, 1000) : 0; });
+    const k = $('#eodCash').value.trim(); E.cash = k ? parseMoney(k) : null;
   };
   const paint = () => {
     readNumbers();
@@ -880,7 +901,8 @@ async function renderClose() {
       <p class="muted small">${bottles}${extras < 0 ? ' · short: check the numbers' : ''}</p>`;
   };
   E.paint = paint;
-  view.querySelectorAll('.counter-val, #eodCard, #eodCash').forEach((i) => { i.oninput = paint; i.onfocus = () => i.select(); });
+  root.querySelectorAll('.counter-val, #eodCash').forEach((i) => { i.oninput = paint; i.onfocus = () => i.select(); });
+  const rf = $('#eodReceipts'); if (rf) rf.onchange = () => handleReceiptFiles([...rf.files]);
   paint();
   if (!E.confirmed) checkWhere();
   const ff = $('#floatForm');
@@ -923,7 +945,8 @@ async function submitEod(close) {
   const E = S.eod; const sh = S.shift;
   E.paint?.();
   if (!E.confirmed) { toast('Confirm where you worked first', 'bad'); $('#whereCard')?.scrollIntoView({ behavior: 'smooth', block: 'center' }); return; }
-  if (E.card === null || E.cash === null) { toast('Enter the card total and cash taken ($0 if none)', 'bad'); (E.card === null ? $('#eodCard') : $('#eodCash')).focus(); return; }
+  if (E.toCheck) { toast(`Check ${E.toCheck} receipt(s) first so the card total is right`, 'bad'); $('.cardbox')?.scrollIntoView({ behavior: 'smooth', block: 'center' }); return; }
+  if (E.cash === null) { toast('Enter the cash taken ($0 if none)', 'bad'); $('#eodCash').focus(); return; }
   const ledger = S.sales.some((x) => !x.voided_at && x.kind !== 'aggregate');
   const units = ledger ? null : E.units;
   if (units && !Object.values(units).some((n) => n > 0)) { toast('Enter how many you sold (or delete the shift / mark a day off)', 'bad'); return; }
@@ -937,7 +960,7 @@ async function submitEod(close) {
   if (outboxItems().length) { toast('Some sales have not synced yet. Wait for signal, then try again.', 'bad'); return; }
   try {
     await rpc('end_of_day', { p_shift: sh.id, p_station: E.station, p_units: units, p_card_cents: E.card, p_cash_cents: E.cash, p_notes: $('#shiftNotes')?.value || null, p_close: close });
-    S.eod = null; await loadShift(); renderClose();
+    S.eod = null; await loadShift(); if (onHome()) await renderHome(); else await renderClose();
     toast(close ? 'Shift closed. Nice work!' : 'Saved. Close it when you are ready.', 'good');
     window.scrollTo({ top: 0, behavior: 'smooth' });
   } catch (err) { fail(err); }
@@ -1589,12 +1612,12 @@ view.addEventListener('click', async (e) => {
         if (!amt) { toast('Type the amount shown on the receipt', 'bad'); break; }
         const res = await rpc('confirm_receipt', { p_receipt: f.dataset.receipt, p_kind: f.kind.value, p_amount_cents: amt, p_is_refund: f.refund.checked, p_provider: f.provider.value || null, p_txn_ref: f.ref.value || null });
         if (res.duplicate) { toast(res.message, 'bad'); break; }
-        await loadShift(); renderReceipts(); toast('Receipt confirmed', 'good'); break; }
+        await refreshReceipts(); toast('Receipt confirmed', 'good'); break; }
       case 'reject-receipt': { const why = await ask('Not a receipt? Say what it is.', { ok: 'Remove', input: 'e.g. blurry duplicate' }); if (!why) break;
-        await rpc('reject_receipt', { p_receipt: id, p_reason: why }); renderReceipts(); break; }
+        await rpc('reject_receipt', { p_receipt: id, p_reason: why }); await refreshReceipts(); break; }
       case 'view-receipt': window.open(await signedUrl('receipts', el.dataset.path, 120), '_blank', 'noopener'); break;
       case 'void-payment': { const why = await ask('Remove this payment?', { ok: 'Remove', danger: true, input: 'Reason' }); if (!why) break;
-        await rpc('void_payment', { p_payment: id, p_reason: why }); await loadShift(); renderReceipts(); break; }
+        await rpc('void_payment', { p_payment: id, p_reason: why }); await refreshReceipts(); break; }
       case 'void-cash': { const why = await ask('Remove this cash entry?', { ok: 'Remove', danger: true, input: 'Reason' }); if (!why) break;
         await rpc('void_cash_movement', { p_id: id, p_reason: why }); await loadShift(); renderClose(); break; }
       case 'close-shift': {
@@ -1643,6 +1666,12 @@ view.addEventListener('click', async (e) => {
       case 'eod-use-map': { const sid = await saveMapServo(S.osmChoices[0]); S.eod.station = sid; S.eod.confirmed = true; renderClose(); toast('Station saved and updated', 'good'); break; }
       case 'eod-inc': case 'eod-dec': { const i = view.querySelector(`.counter-val[data-code="${el.dataset.code}"]`); i.value = Math.max(0, Math.min(1000, (parseInt(i.value, 10) || 0) + (a === 'eod-inc' ? 1 : -1))); S.eod.paint(); i.classList.remove('bump'); void i.offsetWidth; i.classList.add('bump'); break; }
       case 'eod-close': await submitEod(true); break;
+      case 'eod-manual-card': {
+        const amt = await ask('Card payment without a receipt: how much?', { ok: 'Next', input: '0.00' }); if (amt === null) break;
+        const c = parseMoney(amt); if (!c) { toast('Enter an amount like 25 or 25.50', 'bad'); break; }
+        const why = await ask('Why is there no receipt?', { ok: 'Add', input: 'e.g. printer out of paper' }); if (!why) break;
+        await write('add_payment', { p_shift: S.shift.id, p_client_id: uuid(), p_method: 'card', p_amount_cents: c, p_note: why });
+        await refreshReceipts(); toast(`${money(c)} added to card total`, 'good'); break; }
       case 'eod-save': await submitEod(false); break;
       case 'delete-shift': if (await deleteShift(id, el.dataset.what)) route(); break;
       case 'geo-retry': S.pos = null; await locateStations($('#startForm')); break;
