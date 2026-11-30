@@ -969,79 +969,147 @@ function paperworkCard(job) {
 
 // ---------------------------------------------------------------- ANALYTICS
 const MONTHS3 = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-async function renderAnalytics(range = S.anRange || 'week', tab = S.anTab || 'overview') {
-  S.anRange = range; S.anTab = tab;
+const MONTHSL = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+const DAYSL = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+const BACK = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg>';
+const dm = (k) => `${Number(k.slice(8))} ${MONTHS3[+k.slice(5, 7) - 1]}`;
+
+/**
+ * Week buckets for the whole history: weeks with recorded shifts use the shifts (daily detail);
+ * older weeks fall back to that week's invoice (weekly total only). A week belongs to the month/year it starts in.
+ */
+async function loadTimeline(days) {
+  const invs = (await select('invoices', (q) => q.eq('employee_id', S.me.id))).filter((i) => !['void', 'draft'].includes(i.status) && i.period_start);
+  const lines = invs.length ? await select('invoice_lines', (q) => q.in('invoice_id', invs.map((i) => i.id))) : [];
+  const dow = S.org.week_start_dow; const len = S.org.week_length_days;
+  const wkOf = (k) => periodStart(periodEnd(k, dow, len), dow);
+  const weeks = new Map();
+  const W = (s) => { if (!weeks.has(s)) weeks.set(s, { start: s, shiftDays: [], invoices: [], invBottles: 0, invoiced: 0 }); return weeks.get(s); };
+  for (const d of days.values()) if (worked(d) || d.status === 'day_off') W(wkOf(d.date)).shiftDays.push(d);
+  for (const inv of invs) {
+    const w = W(wkOf(addDays(inv.period_start, 3)));
+    w.invoices.push(inv); w.invoiced += inv.total_cents;
+    w.invBottles += lines.filter((l) => l.invoice_id === inv.id && /waka|micro/i.test(l.item)).reduce((t, l) => t + l.qty, 0);
+  }
+  for (const w of weeks.values()) {
+    const s = summarise(w.shiftDays);
+    w.thu = addDays(w.start, 3);
+    if (s.days) { w.source = 'shifts'; w.bottles = s.bottles; w.revenue = s.takenDays ? s.taken : s.value; w.days = s.days; w.sum = s; }
+    else { w.source = w.invoices.length ? 'invoice' : 'none'; w.bottles = w.invBottles; w.revenue = null; w.days = null; w.sum = s; }
+  }
+  return weeks;
+}
+function rollup(weeks) {
+  const r = { bottles: 0, revenue: 0, revWeeks: 0, invoiced: 0, days: 0, weeks: 0, shiftDays: [] };
+  for (const w of weeks) {
+    if (!w.bottles && !w.invoiced && !w.days) continue;
+    r.weeks += 1; r.bottles += w.bottles; r.invoiced += w.invoiced;
+    if (w.revenue != null) { r.revenue += w.revenue; r.revWeeks += 1; }
+    if (w.days) r.days += w.days;
+    r.shiftDays.push(...w.shiftDays);
+  }
+  return r;
+}
+
+async function renderAnalytics(_range, tab = S.anTab || 'overview') {
+  S.anTab = tab;
   const today = todayKey(); const T = targets();
-  const days = await loadRecentDays(190);
+  const days = await loadRecentDays(420);
   const all = [...days.values()];
   const wkStart = periodStart(periodEnd(today, S.org.week_start_dow, S.org.week_length_days), S.org.week_start_dow);
-  const R = {
-    week: { from: wkStart, to: addDays(wkStart, 6), prevFrom: addDays(wkStart, -7), label: 'This week', prevLabel: 'last week' },
-    month: { from: `${today.slice(0, 8)}01`, to: today, prevFrom: null, label: 'This month', prevLabel: 'last month' },
-    quarter: { from: addDays(today, -89), to: today, prevFrom: addDays(today, -179), label: 'Last 90 days', prevLabel: 'previous 90 days' },
-    year: { label: 'Since February' },
-  }[range];
-  if (range === 'month') { const [y, mo] = today.split('-').map(Number); const pm = new Date(Date.UTC(y, mo - 2, 1)).toISOString().slice(0, 10); R.prevFrom = pm; R.prevTo = addDays(R.from, -1); }
-  const inRange = (d, a, b) => d.date >= a && d.date <= b;
   const head = `<div class="hello"><div><h1>Analytics</h1><p>Built from your recorded shifts and invoices</p></div></div>
     <div class="seg" role="radiogroup" aria-label="View">${[['overview', 'Overview'], ['locations', 'Locations'], ['goals', 'Goals']].map(([k, v]) => `<button role="radio" aria-checked="${k === tab}" data-action="an-tab" data-tab="${k}">${v}</button>`).join('')}</div>`;
-
   if (tab === 'goals') return renderGoals(head, days, T, today, wkStart);
-  if (tab === 'locations') return renderLocations(head, all, range, R, today);
+  if (tab === 'locations') return renderLocations(head, all, null, null, today);
 
-  const rangeSeg = `<div class="seg" role="radiogroup" aria-label="Period">${[['week', 'Week'], ['month', 'Month'], ['quarter', '90 days'], ['year', 'Year']].map(([k, v]) => `<button role="radio" aria-checked="${k === range}" data-action="an-range" data-range="${k}">${v}</button>`).join('')}</div>`;
-  if (range === 'year') {
-    const invs = (await select('invoices', (q) => q.eq('employee_id', S.me.id).neq('status', 'void').neq('status', 'draft'))).filter((i) => i.issue_date);
-    const lines = invs.length ? await select('invoice_lines', (q) => q.in('invoice_id', invs.map((i) => i.id))) : [];
-    const byM = new Map();
-    for (const i of invs) { const k = i.issue_date.slice(0, 7); const b = lines.filter((l) => l.invoice_id === i.id && /waka|micro/i.test(l.item)).reduce((t, l) => t + l.qty, 0);
-      const cur = byM.get(k) || { b: 0, c: 0, n: 0 }; cur.b += b; cur.c += i.total_cents; cur.n += 1; byM.set(k, cur); }
-    const keys = [...byM.keys()].sort(); const best = keys.reduce((a, k) => (byM.get(k).b > (byM.get(a)?.b ?? -1) ? k : a), keys[0]);
-    const tot = keys.reduce((t, k) => t + byM.get(k).b, 0); const totC = keys.reduce((t, k) => t + byM.get(k).c, 0);
-    view.innerHTML = `${head}${rangeSeg}
-      <section class="card feature"><div class="big-stat"><strong>${tot.toLocaleString('en-AU')}</strong><span>bottles invoiced since ${keys[0] ? MONTHS3[+keys[0].slice(5) - 1] : '—'}</span></div>
-        <div class="compare"><div><span class="c-label">Invoiced</span><span class="c-value">${moneyShort(totC)}</span></div>
-        <div><span class="c-label">Invoices</span><span class="c-value">${invs.length}</span></div>
-        <div><span class="c-label">Per month</span><span class="c-value">${keys.length ? Math.round(tot / keys.length) : '—'}</span></div></div></section>
-      <section class="card"><div class="row-between"><h2>Bottles by month</h2><span class="faint small">from invoices</span></div><div id="anBars"></div></section>`;
-    bars($('#anBars'), keys.map((k) => ({ label: MONTHS3[+k.slice(5) - 1], value: byM.get(k).b, hi: k === best, tip: `<b>${byM.get(k).b} bottles</b><br>${MONTHS3[+k.slice(5) - 1]} ${k.slice(0, 4)} · ${moneyShort(byM.get(k).c)} invoiced` })), { height: 160 });
-    return;
-  }
-  const cur = summarise(all.filter((d) => inRange(d, R.from, R.to)));
-  const prevTo = R.prevTo || addDays(R.prevFrom, Math.round((Math.min(new Date(today), new Date(R.to)) - new Date(R.from)) / 864e5));
-  const prev = summarise(all.filter((d) => inRange(d, R.prevFrom, prevTo)));
-  // chart series
-  let series = [];
-  if (range === 'week') series = Array.from({ length: 7 }, (_, i) => { const k = addDays(R.from, i); const d = days.get(k); return { k, label: DOW[i], value: d && worked(d) ? d.bottles : 0, d }; });
-  else if (range === 'month') { for (let k = R.from; k <= today; k = addDays(k, 1)) { const d = days.get(k); series.push({ k, label: Number(k.slice(8)) % 5 === 1 ? String(Number(k.slice(8))) : '', value: d && worked(d) ? d.bottles : 0, d }); } }
-  else { for (let w = 12; w >= 0; w--) { const a = addDays(wkStart, -7 * w); const s = summarise(all.filter((d) => inRange(d, a, addDays(a, 6)))); series.push({ k: a, label: w % 3 === 0 ? `${Number(a.slice(8))}/${Number(a.slice(5, 7))}` : '', value: s.bottles, s }); } }
-  const best = series.reduce((a, b) => (b.value > (a?.value ?? -1) ? b : a), null);
-  // heatmap: 12 weeks to this week
+  S.timeline = await loadTimeline(days);
+  // heatmap: 12 weeks to this week; weekday averages over 90 days
   const hmStart = addDays(wkStart, -7 * 11); const cells = [];
   for (let i = 0; i < 84; i++) { const k = addDays(hmStart, i); const d = days.get(k); cells.push({ date: k, value: k > today ? null : d && worked(d) ? d.bottles : d?.status === 'day_off' ? 0 : null, tip: `${longDate(k)}${d && worked(d) ? `: ${d.bottles} bottles` : d?.status === 'day_off' ? ': day off' : ''}` }); }
-  // weekday averages over the period window (closed days)
   const wd = Array.from({ length: 7 }, () => ({ b: 0, n: 0 }));
   for (const d of all.filter((x) => x.status === 'closed' && x.date >= addDays(today, -90))) { const w = wd[isoDow(d.date) - 1]; w.b += d.bottles; w.n += 1; }
   const wdAvg = wd.map((w) => (w.n ? w.b / w.n : 0)); const wdBest = wdAvg.indexOf(Math.max(...wdAvg));
-  view.innerHTML = `${head}${rangeSeg}
-    <section class="card feature">
-      <div class="row-between"><span class="faint small">${R.label}</span>${prev.days ? delta(cur.bottles, prev.bottles) : ''}</div>
-      <div class="big-stat"><strong>${cur.bottles}</strong><span>bottles${prev.days ? ` · ${prev.bottles} ${R.prevLabel}${range !== 'quarter' ? ' at this point' : ''}` : ''}</span></div>
-      <div class="compare"><div><span class="c-label">Revenue</span><span class="c-value">${moneyShort(cur.takenDays ? cur.taken : cur.value)}</span></div>
-        <div><span class="c-label">Commission</span><span class="c-value">${moneyShort(cur.commission)}</span></div>
-        <div><span class="c-label">Per day</span><span class="c-value">${cur.days ? cur.perDay.toFixed(1) : '—'}</span></div></div>
-    </section>
-    <section class="card"><div class="row-between"><h2>${range === 'quarter' ? 'Bottles by week' : 'Bottles by day'}</h2>${best?.value ? `<span class="faint small">best ${range === 'quarter' ? 'week' : 'day'} ${best.value}</span>` : ''}</div><div id="anBars"></div></section>
+  view.innerHTML = `${head}
+    <section class="card feature" id="explorer"></section>
+    <section class="card" id="funnelCard"></section>
     <section class="card"><div class="row-between"><h2>Rhythm</h2><span class="faint small">last 12 weeks</span></div>${heatmap(cells, {})}
       <div class="heat-legend"><span>less</span><span class="hc l1"></span><span class="hc l2"></span><span class="hc l3"></span><span class="hc l4"></span><span>more</span></div></section>
-    <section class="card"><div class="row-between"><h2>Best days of the week</h2><span class="faint small">avg bottles, 90 days</span></div><div id="anWd"></div></section>
-    <section class="card"><h2>Funnel</h2>${cur.approaches ? funnel([{ label: 'Approached', value: cur.approaches }, { label: 'Demos', value: cur.demos }, { label: 'Sales', value: cur.sales }, { label: 'Bottles', value: cur.bottles }])
-      : '<p class="muted small">No approaches logged in this period yet. Use the Log tab during a shift and the funnel fills in.</p>'}</section>`;
-  if (range === 'month') areaChart($('#anBars'), series.map((x, i) => ({ x: String(Number(x.k.slice(8))), y: x.value, showX: i % 5 === 0 || i === series.length - 1,
-    tip: `<b>${x.value} bottles</b><br>${longDate(x.k)}${x.d?.taken != null ? ` · ${money(x.d.taken)}` : x.d?.status === 'day_off' ? ' · day off' : ''}` })), { height: 150 });
-  else bars($('#anBars'), series.map((x) => ({ label: x.label, value: x.value, hi: x === best && x.value > 0,
-    tip: range === 'quarter' ? `<b>${x.value} bottles</b><br>Week of ${dayLabel(x.k)}${x.s?.days ? ` · ${x.s.days} days` : ''}` : `<b>${x.value} bottles</b><br>${longDate(x.k)}${x.d?.taken != null ? ` · ${money(x.d.taken)}` : x.d?.status === 'day_off' ? ' · day off' : ''}` })), { height: 150 });
-  bars($('#anWd'), wdAvg.map((v, i) => ({ label: DOW[i], value: Math.round(v * 10) / 10, hi: i === wdBest && v > 0, tip: `<b>${v.toFixed(1)} bottles</b><br>average ${['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'][i]} · ${wd[i].n} days` })), { height: 110 });
+    <section class="card"><div class="row-between"><h2>Best days of the week</h2><span class="faint small">avg bottles, 90 days</span></div><div id="anWd"></div></section>`;
+  bars($('#anWd'), wdAvg.map((v, i) => ({ label: DOW[i], value: Math.round(v * 10) / 10, hi: i === wdBest && v > 0, tip: `<b>${v.toFixed(1)} bottles</b><br>average ${DAYSL[i]} · ${wd[i].n} days` })), { height: 110, showValues: true, fmt: (v) => v.toFixed(1) });
+  renderExplorer();
+}
+
+/** Years → months → weeks → days. Tapping a bar opens the level below; the breadcrumb goes back up. */
+function renderExplorer(dir = '') {
+  const el = $('#explorer'); if (!el) return;
+  const today = todayKey(); const weeks = [...S.timeline.values()].sort((a, b) => a.start.localeCompare(b.start));
+  const D = S.drill || (S.drill = { level: 'all' });
+  const yOf = (w) => +w.start.slice(0, 4); const mOf = (w) => +w.start.slice(5, 7); // a week belongs to the month it starts in
+  let title; let items = []; let node; let prev = null; let prevLabel = ''; let unit = 'week'; let pick = null; let extra = '';
+  const crumbs = [['all', 'All years']];
+  if (D.level !== 'all') crumbs.push(['year', String(D.y)]);
+  if (D.level === 'month' || D.level === 'week') crumbs.push(['month', MONTHSL[D.m - 1]]);
+  if (D.level === 'week') crumbs.push(['week', `Week of ${dm(D.w)}`]);
+
+  if (D.level === 'all') {
+    const years = [...new Set(weeks.map(yOf).concat(+today.slice(0, 4)))].sort();
+    node = rollup(weeks); title = 'All time';
+    items = years.map((y) => { const r = rollup(weeks.filter((w) => yOf(w) === y)); return { label: String(y), aria: String(y), value: r.bottles, r, y, tip: `<b>${r.bottles} bottles</b><br>${y}` }; });
+    pick = (i) => { S.drill = { level: 'year', y: items[i].y }; renderExplorer('in'); };
+    unit = 'year';
+  } else if (D.level === 'year') {
+    node = rollup(weeks.filter((w) => yOf(w) === D.y)); title = String(D.y);
+    const p = rollup(weeks.filter((w) => yOf(w) === D.y - 1)); if (p.weeks) { prev = p; prevLabel = String(D.y - 1); }
+    items = MONTHSL.map((name, i) => { const r = rollup(weeks.filter((w) => yOf(w) === D.y && mOf(w) === i + 1)); const future = `${D.y}-${String(i + 1).padStart(2, '0')}` > today.slice(0, 7);
+      return { label: MONTHS3[i][0] + MONTHS3[i].slice(1, 3), aria: `${name} ${D.y}`, value: r.bottles, r, m: i + 1, disabled: future || !r.weeks, tip: `<b>${r.bottles} bottles</b><br>${name}` }; });
+    pick = (i) => { S.drill = { level: 'month', y: D.y, m: items[i].m }; renderExplorer('in'); };
+    unit = 'month';
+  } else if (D.level === 'month') {
+    const ws = weeks.filter((w) => yOf(w) === D.y && mOf(w) === D.m);
+    node = rollup(ws); title = `${MONTHSL[D.m - 1]} ${D.y}`;
+    const pm = D.m === 1 ? { y: D.y - 1, m: 12 } : { y: D.y, m: D.m - 1 };
+    const p = rollup(weeks.filter((w) => yOf(w) === pm.y && mOf(w) === pm.m)); if (p.weeks) { prev = p; prevLabel = MONTHSL[pm.m - 1]; }
+    items = ws.map((w) => ({ label: dm(w.start).replace(' ', ' '), aria: `Week of ${dm(w.start)}`, value: w.bottles, w, disabled: w.start > today,
+      tip: `<b>${w.bottles} bottles</b><br>Week of ${dm(w.start)}${w.source === 'invoice' ? ' · invoice' : w.days ? ` · ${w.days} days` : ''}` }));
+    pick = (i) => { S.drill = { level: 'week', y: D.y, m: D.m, w: items[i].w.start }; renderExplorer('in'); };
+  } else {
+    const w = S.timeline.get(D.w); title = `${dm(D.w)} – ${dm(addDays(D.w, 6))}`;
+    node = rollup(w ? [w] : []); unit = 'day';
+    const pw = S.timeline.get(addDays(D.w, -7)); if (pw && (pw.bottles || pw.invoiced)) { prev = rollup([pw]); prevLabel = 'the week before'; }
+    if (w?.source === 'shifts') {
+      items = Array.from({ length: 7 }, (_, i) => { const k = addDays(D.w, i); const d = S.days.get(k);
+        return { label: DOW[i], aria: longDate(k), value: d && worked(d) ? d.bottles : 0, d, k, disabled: !d || k > today,
+          tip: `<b>${d && worked(d) ? `${d.bottles} bottles` : d?.status === 'day_off' ? 'Day off' : 'No record'}</b><br>${longDate(k)}` }; });
+      pick = (i) => { const d = items[i].d; if (d?.shift) shiftDetail(d.shift.id); };
+    } else if (w?.invoices.length) {
+      extra = `<div class="stack">${w.invoices.map((inv) => `<div class="sale" role="button" tabindex="0" data-action="invoice-sheet" data-id="${inv.id}"><div><strong>${invLabel(inv)}</strong>
+        <span class="faint small">${dm(inv.period_start)} – ${dm(inv.period_end)} · ${w.invBottles} bottles</span></div><span class="sale-right">${money(inv.total_cents)}</span></div>`).join('')}
+        <p class="src-note"><i></i>Daily figures weren't recorded this week, only the weekly invoice. Tap it to see the photo and lines.</p></div>`;
+    } else extra = '<p class="muted small">Nothing recorded this week.</p>';
+  }
+  const best = items.reduce((a, b) => (!b.disabled && b.value > (a?.value ?? 0) ? b : a), null);
+  items.forEach((it) => { it.hi = it === best; });
+  const perLabel = D.level === 'week' ? 'Per day' : 'Per week';
+  const perVal = D.level === 'week' ? (node.days ? (node.bottles / node.days).toFixed(1) : '—') : (node.weeks ? Math.round(node.bottles / node.weeks) : '—');
+  el.className = `card feature ${dir === 'in' ? 'drill-in' : dir === 'out' ? 'drill-out' : ''}`;
+  el.innerHTML = `
+    <div class="explore-head">
+      <nav class="crumbs" aria-label="Breadcrumb">${crumbs.map(([lvl, lab], i) => (i === crumbs.length - 1 ? `<span class="here" aria-current="page">${esc(lab)}</span>` : `<button data-action="drill-to" data-level="${lvl}">${esc(lab)}</button><span class="sep">›</span>`)).join('')}</nav>
+      ${D.level !== 'all' ? `<button class="back" data-action="drill-up" aria-label="Up one level">${BACK}</button>` : ''}
+    </div>
+    <div class="row-between"><span class="faint small">${esc(title)}</span>${prev ? `<span class="row-between" style="gap:6px">${delta(node.bottles, prev.bottles)}<span class="faint small">vs ${esc(prevLabel)}</span></span>` : ''}</div>
+    <div class="big-stat"><strong>${node.bottles.toLocaleString('en-AU')}</strong><span>bottles</span></div>
+    <div class="compare"><div><span class="c-label">Revenue</span><span class="c-value">${node.revWeeks ? moneyShort(node.revenue) : '—'}</span></div>
+      <div><span class="c-label">Invoiced</span><span class="c-value">${node.invoiced ? moneyShort(node.invoiced) : '—'}</span></div>
+      <div><span class="c-label">${perLabel}</span><span class="c-value">${perVal}</span></div></div>
+    ${items.length ? `<div id="drillBars"></div><p class="hint">${unit === 'day' ? 'Tap a day to open that shift' : `Tap a ${unit} to see its ${unit === 'year' ? 'months' : unit === 'month' ? 'weeks' : 'days'}`}</p>` : ''}
+    ${extra}
+    ${node.revWeeks && node.revWeeks < node.weeks ? `<p class="src-note"><i></i>Revenue covers ${node.revWeeks} of ${node.weeks} weeks: the app records it from 26 Oct. Earlier weeks come from your invoices.</p>` : ''}`;
+  if (items.length) bars($('#drillBars'), items, { height: 150, onPick: pick, showValues: true, fmt: (v) => String(v) });
+  // funnel follows the selected period (logged approaches only)
+  const s = summarise(node.shiftDays);
+  $('#funnelCard').innerHTML = `<div class="row-between"><h2>Funnel</h2><span class="faint small">${esc(title)}</span></div>${s.approaches ? funnel([{ label: 'Approached', value: s.approaches }, { label: 'Demos', value: s.demos }, { label: 'Sales', value: s.sales }, { label: 'Bottles', value: s.bottles }])
+    : '<p class="muted small">No approaches logged in this period. Use the Log tab during a shift and the funnel fills in.</p>'}`;
 }
 
 function renderLocations(head, all, range, R, today) {
@@ -1565,6 +1633,8 @@ view.addEventListener('click', async (e) => {
       case 'set-targets': targetsSheet(); break;
       case 'an-tab': await renderAnalytics(S.anRange, el.dataset.tab); break;
       case 'an-range': await renderAnalytics(el.dataset.range, 'overview'); break;
+      case 'drill-to': { const D = S.drill; S.drill = el.dataset.level === 'all' ? { level: 'all' } : el.dataset.level === 'year' ? { level: 'year', y: D.y } : { level: 'month', y: D.y, m: D.m }; renderExplorer('out'); break; }
+      case 'drill-up': { const D = S.drill; S.drill = D.level === 'week' ? { level: 'month', y: D.y, m: D.m } : D.level === 'month' ? { level: 'year', y: D.y } : { level: 'all' }; renderExplorer('out'); break; }
       case 'add-station': await addStationSheet(); break;
       case 'eod-confirm': { const sel = $('#whereSel'); if (sel && !$('#wherePick').hidden) S.eod.station = sel.value; S.eod.confirmed = true; renderClose(); setTimeout(() => $('#numbersCard')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 60); break; }
       case 'eod-change': { $('#wherePick').hidden = false; el.hidden = true; const sel = $('#whereSel'); sel.focus(); sel.onchange = () => { S.eod.station = sel.value; $('.where-name').textContent = S.stations.find((x) => x.id === sel.value)?.name || ''; checkWhere(); }; break; }

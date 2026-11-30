@@ -79,22 +79,30 @@ export function areaChart(el, points, { height = 150, yLabel = (v) => String(v) 
   svg.addEventListener('pointerleave', hide);
 }
 
-/** Capsule bars. items: [{ label, value, tip, hi }] — hi marks the highlighted bar. */
-export function bars(el, items, { height = 150, fmt = (v) => String(v) } = {}) {
+/**
+ * Capsule bars. items: [{ label, value, tip, hi, valueLabel }]
+ * onPick(i): tapping a bar drills in (bars show a value on top and a "drillable" affordance).
+ */
+export function bars(el, items, { height = 150, fmt = (v) => String(v), onPick = null, showValues = false } = {}) {
   const max = Math.max(1, ...items.map((i) => i.value));
-  el.innerHTML = `<div class="bars2" style="--h:${height}px" role="img" aria-label="Bar chart">
-    ${items.map((it, i) => `<button type="button" class="b2 ${it.hi ? 'hi' : ''} ${it.value ? '' : 'zero'}" data-i="${i}" style="--v:${Math.max(it.value ? 0.06 : 0.04, it.value / max)};--d:${i}">
+  el.innerHTML = `<div class="bars2 ${onPick ? 'pickable' : ''} ${showValues ? 'valued' : ''} ${items.length > 8 ? 'dense' : ''}" style="--h:${height}px" role="${onPick ? 'group' : 'img'}" aria-label="Bar chart">
+    ${items.map((it, i) => `<button type="button" class="b2 ${it.hi ? 'hi' : ''} ${it.value ? '' : 'zero'}" data-i="${i}" style="--v:${Math.max(it.value ? 0.06 : 0.035, it.value / max)};--d:${i}"
+      ${onPick ? `aria-label="${String(it.aria || it.label).replace(/"/g, '')}: ${fmt(it.value)}. Open"` : ''} ${onPick && it.disabled ? 'disabled' : ''}>
+      ${showValues ? `<span class="b2-val">${it.value ? (it.valueLabel ?? fmt(it.value)) : ''}</span>` : ''}
       <span class="b2-bar"></span><span class="b2-label">${it.label}</span></button>`).join('')}
     <div class="tip" hidden></div></div>`;
   const tip = el.querySelector('.tip'); const wrap = el.querySelector('.bars2');
+  const show = (b) => {
+    el.querySelectorAll('.b2.sel').forEach((x) => x.classList.remove('sel')); b.classList.add('sel');
+    const it = items[+b.dataset.i]; tip.hidden = false; tip.innerHTML = it.tip || `${it.label}: ${fmt(it.value)}`;
+    const r = b.getBoundingClientRect(); const w = wrap.getBoundingClientRect();
+    tip.style.left = `${Math.max(4, Math.min(w.width - tip.offsetWidth - 4, r.left - w.left + r.width / 2 - tip.offsetWidth / 2))}px`;
+  };
   el.querySelectorAll('.b2').forEach((b) => {
-    const open = () => {
-      el.querySelectorAll('.b2.sel').forEach((x) => x.classList.remove('sel')); b.classList.add('sel');
-      const it = items[+b.dataset.i]; tip.hidden = false; tip.innerHTML = it.tip || `${it.label}: ${fmt(it.value)}`;
-      const r = b.getBoundingClientRect(); const w = wrap.getBoundingClientRect();
-      tip.style.left = `${Math.max(4, Math.min(w.width - tip.offsetWidth - 4, r.left - w.left + r.width / 2 - tip.offsetWidth / 2))}px`;
-    };
-    b.addEventListener('pointerenter', open); b.addEventListener('click', open);
+    b.addEventListener('pointerenter', (e) => { if (e.pointerType === 'mouse') show(b); });
+    b.addEventListener('click', () => {
+      if (onPick) { b.classList.add('picked'); setTimeout(() => onPick(+b.dataset.i), 140); } else show(b);
+    });
   });
   wrap.addEventListener('pointerleave', () => { tip.hidden = true; el.querySelectorAll('.b2.sel').forEach((x) => x.classList.remove('sel')); });
 }

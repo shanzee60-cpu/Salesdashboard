@@ -286,7 +286,13 @@ await step('targets, analytics, insights and profile render from recorded data',
   await page.waitForFunction(() => window.__mock.calls.some((c) => c.fn === 'set_my_targets' && c.args.p_day === 40));
   await page.getByRole('radio', { name: 'Locations' }).click(); await page.locator('.loc-card, .card').first().waitFor();
   await page.getByRole('radio', { name: 'Overview' }).click();
-  for (const r of ['Month', '90 days', 'Year', 'Week']) { await page.getByRole('radio', { name: r }).click(); await page.waitForTimeout(150); }
+  // drill down: years -> months -> weeks -> days, then back up with the breadcrumb
+  const drill = async () => { await page.locator('#drillBars .b2:not([disabled])').last().click(); await page.waitForTimeout(250); };
+  await drill(); await page.locator('.crumbs .here').getByText(/^\d{4}$/).waitFor();
+  await drill(); await page.locator('.crumbs .here').getByText(/January|February|March|April|May|June|July|August|September|October|November|December/).waitFor();
+  await drill(); await page.locator('.crumbs .here').getByText(/Week of/).waitFor();
+  await page.click('[data-action=drill-up]'); await page.locator('.crumbs .here').getByText(/January|February|March|April|May|June|July|August|September|October|November|December/).waitFor();
+  await page.click('[data-action=drill-to][data-level=all]'); await page.locator('.crumbs .here').getByText('All years').waitFor();
   await page.goto(page.url().split('#')[0] + '#insights'); await page.getByRole('heading', { name: 'Briefing' }).waitFor();
   await page.goto(page.url().split('#')[0] + '#profile'); await page.getByRole('link', { name: /Invoices/ }).waitFor();
   await page.goto(page.url().split('#')[0] + '#home'); await page.locator('.ring').first().waitFor();
