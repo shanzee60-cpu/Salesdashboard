@@ -1,13 +1,17 @@
 {
   "name": "salesdashboard",
   "version": "1.0.0",
-  "description": "Mobile-first sales dashboard: pipeline, revenue and conversion with time-zone-correct reporting.",
+  "description": "WakaWax sales, shifts, reconciliation and commission invoices (Supabase + static PWA).",
   "type": "module",
   "private": true,
   "scripts": {
     "start": "node scripts/serve.mjs",
     "test": "node --test \"tests/*.test.js\"",
-    "e2e": "node tests/e2e/smoke.mjs"
+    "e2e": "node tests/e2e/smoke.mjs",
+    "build": "node scripts/build-web.mjs",
+    "test:web": "node scripts/build-web.mjs && node tests/web/app.e2e.mjs"
   },
-  "engines": { "node": ">=20" }
+  "engines": {
+    "node": ">=20"
+  }
 }

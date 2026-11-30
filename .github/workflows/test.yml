@@ -8,13 +8,14 @@ jobs:
       - uses: actions/setup-node@v4
         with: { node-version: 22 }
       - run: npm test
-  e2e:
+  web-e2e:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with: { node-version: 22 }
-      - run: sudo apt-get install -y poppler-utils # pdftotext, to check the invoice PDF
       - run: npm install --no-save playwright@1.49.1 && npx playwright install --with-deps chromium
-      - run: npm run e2e
-      - run: node scripts/build-artifact.mjs && node tests/e2e/cloud.mjs
+      - run: node scripts/build-web.mjs && node tests/web/app.e2e.mjs
+        env:
+          SUPABASE_URL: https://example0000000000000.supabase.co
+          SUPABASE_PUBLISHABLE_KEY: sb_publishable_test

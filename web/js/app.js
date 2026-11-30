@@ -1,0 +1,856 @@
+import { supabase, rpc, select, write, flushOutbox, outboxItems, onOutboxChange, uuid,
+  uploadReceipt, queueUpload, dropUpload, pendingUploads, signedUrl, uploadInvoicePdf } from './api.js';
+import { money, moneyShort, signedMoney, parseMoney, todayKey, addDays, periodEnd, periodStart, dayLabel, longDate,
+  invoiceDate, timeOf, esc } from './util.js';
+import { sha256Hex, compressImage, readReceipt } from './receipts.js';
+import { invoicePdf } from './invoice-pdf.js';
+
+const $ = (s, el = document) => el.querySelector(s);
+const view = $('#view');
+
+const S = {
+  user: null, me: null, org: null, products: [], prices: [], stations: [], myStations: [],
+  shift: null, sales: [], recon: null, notifications: [], cart: {}, pay: 'cash', splitCard: '',
+  mode: 'sale', ocr: true,
+};
+
+// ---------------------------------------------------------------- UI helpers
+function toast(msg, kind = '') {
+  const t = $('#toast');
+  t.textContent = msg; t.className = `toast ${kind}`; t.hidden = false;
+  clearTimeout(toast.t); toast.t = setTimeout(() => { t.hidden = true; }, 3500);
+}
+function fail(e) { toast(e?.message || String(e), 'bad'); }
+
+function ask(message, { ok = 'Continue', danger = false, input = null } = {}) {
+  return new Promise((resolve) => {
+    const d = $('#ask');
+    $('#askText').textContent = message;
+    const field = $('#askInput');
+    field.hidden = !input; field.value = ''; field.placeholder = input || '';
+    $('#askOk').textContent = ok;
+    $('#askOk').className = `btn ${danger ? 'btn-danger' : 'btn-primary'}`;
+    const done = (v) => { d.close(); resolve(v); };
+    $('#askOk').onclick = () => {
+      if (input && !field.value.trim()) { field.focus(); return; }
+      done(input ? field.value.trim() : true);
+    };
+    $('#askCancel').onclick = () => done(input ? null : false);
+    d.oncancel = () => done(input ? null : false);
+    d.showModal();
+    (input ? field : $('#askOk')).focus();
+  });
+}
+
+function busy(btn, on) {
+  if (!btn) return;
+  btn.disabled = on;
+  if (on) { btn.dataset.label = btn.textContent; btn.textContent = 'Working…'; } else if (btn.dataset.label) btn.textContent = btn.dataset.label;
+}
+
+const isManager = () => ['manager', 'admin'].includes(S.me?.role);
+const isAdmin = () => S.me?.role === 'admin';
+
+// ---------------------------------------------------------------- data
+function currentPrice(productId, stationId, date = todayKey()) {
+  return S.prices.filter((p) => p.product_id === productId && p.effective_from <= date && (p.station_id === stationId || p.station_id === null))
+    .sort((a, b) => (b.station_id ? 1 : 0) - (a.station_id ? 1 : 0) || b.effective_from.localeCompare(a.effective_from) || b.created_at.localeCompare(a.created_at))[0]?.price_cents ?? null;
+}
+
+async function loadBase() {
+  const [me] = await select('employees', (q) => q.eq('user_id', S.user.id).eq('active', true));
+  S.me = me || null;
+  if (!S.me) return;
+  const [org] = await select('organizations');
+  S.org = org;
+  [S.products, S.prices, S.stations] = await Promise.all([
+    select('products', (q) => q.eq('active', true).order('sort_order')),
+    select('product_prices'),
+    select('stations', (q) => q.eq('active', true).order('name')),
+  ]);
+  const assigned = await select('employee_stations', (q) => q.eq('employee_id', S.me.id));
+  S.myStations = assigned.length ? S.stations.filter((s) => assigned.some((a) => a.station_id === s.id)) : S.stations;
+}
+
+async function loadShift() {
+  const rows = await select('shifts', (q) => q.eq('employee_id', S.me.id).eq('business_date', todayKey()).neq('status', 'cancelled'));
+  S.shift = rows[0] || null;
+  if (S.shift && S.shift.status !== 'day_off') {
+    const [sales, recon] = await Promise.all([
+      select('sales', (q) => q.eq('shift_id', S.shift.id).order('created_at', { ascending: false })),
+      rpc('compute_reconciliation', { p_shift: S.shift.id }),
+    ]);
+    const ids = sales.map((s) => s.id);
+    const lines = ids.length ? await select('sale_lines', (q) => q.in('sale_id', ids)) : [];
+    S.sales = sales.map((s) => ({ ...s, lines: lines.filter((l) => l.sale_id === s.id) }));
+    S.recon = recon;
+  } else { S.sales = []; S.recon = null; }
+}
+
+async function loadNotifications() {
+  S.notifications = await select('notifications', (q) => q.is('read_at', null).order('created_at', { ascending: false }).limit(20));
+  const b = $('#notifBadge');
+  b.textContent = S.notifications.length; b.hidden = !S.notifications.length;
+}
+
+// ---------------------------------------------------------------- shell
+function setNav(route) {
+  document.querySelectorAll('.tabbar a').forEach((a) => a.setAttribute('aria-current', a.dataset.route === route ? 'page' : 'false'));
+  $('#teamTab').hidden = !isManager();
+}
+
+function renderSyncState() {
+  const pending = outboxItems().length;
+  const el = $('#sync');
+  if (!navigator.onLine) { el.textContent = pending ? `Offline · ${pending} waiting` : 'Offline'; el.className = 'sync warn'; }
+  else if (pending) { el.textContent = `Syncing ${pending}…`; el.className = 'sync warn'; }
+  else { el.textContent = 'Synced'; el.className = 'sync good'; }
+}
+
+async function syncNow() {
+  const res = await flushOutbox();
+  if (res.rejected.length) toast(`${res.rejected.length} queued change(s) were refused: ${res.rejected[0].error}`, 'bad');
+  const uploads = await pendingUploads().catch(() => []);
+  for (const u of uploads) {
+    try { await uploadReceipt(u); await dropUpload(u.sha256); } catch (e) { if (!e.offline) { await dropUpload(u.sha256); toast(e.message, 'bad'); } break; }
+  }
+  renderSyncState();
+  if (!res.remaining && S.me) { await loadShift().catch(() => {}); route(); }
+}
+window.addEventListener('online', syncNow);
+window.addEventListener('offline', renderSyncState);
+onOutboxChange(renderSyncState);
+setInterval(() => { if (navigator.onLine && outboxItems().length) syncNow(); }, 30000);
+
+// ---------------------------------------------------------------- auth
+function renderAuth(mode = 'signin', note = '') {
+  document.body.classList.add('signed-out');
+  view.innerHTML = `
+  <section class="auth">
+    <div class="brandmark" aria-hidden="true">W</div>
+    <h1>WakaWax</h1>
+    <p class="muted">${mode === 'signup' ? 'Create your account with the email your manager invited.' : mode === 'reset' ? 'We will email you a link to set a new password.' : 'Sign in to start your shift.'}</p>
+    ${note ? `<p class="notice">${esc(note)}</p>` : ''}
+    <form id="authForm" class="stack" novalidate>
+      <label class="field">Email<input name="email" type="email" autocomplete="email" required inputmode="email"></label>
+      ${mode !== 'reset' ? `<label class="field">Password<input name="password" type="password" autocomplete="${mode === 'signup' ? 'new-password' : 'current-password'}" minlength="8" required></label>` : ''}
+      <button class="btn btn-primary btn-lg" type="submit">${mode === 'signup' ? 'Create account' : mode === 'reset' ? 'Send reset link' : 'Sign in'}</button>
+    </form>
+    <div class="auth-links">
+      ${mode !== 'signin' ? '<button class="link" data-auth="signin">Sign in instead</button>' : '<button class="link" data-auth="signup">First time? Create your account</button>'}
+      ${mode === 'signin' ? '<button class="link" data-auth="reset">Forgot password</button>' : ''}
+    </div>
+  </section>`;
+  view.querySelectorAll('[data-auth]').forEach((b) => { b.onclick = () => renderAuth(b.dataset.auth); });
+  $('#authForm').onsubmit = async (e) => {
+    e.preventDefault();
+    const f = e.target; const btn = f.querySelector('button');
+    const email = f.email.value.trim(); const password = f.password?.value;
+    if (!email || (mode !== 'reset' && (!password || password.length < 8))) return toast('Enter your email and a password of at least 8 characters', 'bad');
+    busy(btn, true);
+    try {
+      if (mode === 'signin') {
+        const { error } = await supabase.auth.signInWithPassword({ email, password });
+        if (error) throw error;
+      } else if (mode === 'signup') {
+        const { data, error } = await supabase.auth.signUp({ email, password, options: { emailRedirectTo: location.origin } });
+        if (error) throw error;
+        if (!data.session) return renderAuth('signin', 'Check your email and tap the confirmation link, then sign in here.');
+      } else {
+        const { error } = await supabase.auth.resetPasswordForEmail(email, { redirectTo: `${location.origin}/#set-password` });
+        if (error) throw error;
+        return renderAuth('signin', 'If that email has an account, a reset link is on its way.');
+      }
+    } catch (err) { fail(err); } finally { busy(btn, false); }
+  };
+}
+
+function renderSetPassword() {
+  view.innerHTML = `<section class="auth"><h1>Set a new password</h1>
+    <form id="pwForm" class="stack"><label class="field">New password<input name="password" type="password" minlength="8" autocomplete="new-password" required></label>
+    <button class="btn btn-primary btn-lg">Save password</button></form></section>`;
+  $('#pwForm').onsubmit = async (e) => {
+    e.preventDefault();
+    const { error } = await supabase.auth.updateUser({ password: e.target.password.value });
+    if (error) return fail(error);
+    toast('Password saved'); location.hash = '#home';
+  };
+}
+
+// ---------------------------------------------------------------- HOME
+function kpi(label, value, sub = '') { return `<div class="kpi"><span class="kpi-label">${label}</span><strong class="kpi-value">${value}</strong>${sub ? `<span class="kpi-sub">${sub}</span>` : ''}</div>`; }
+
+async function renderHome() {
+  const r = S.recon; const sh = S.shift;
+  const weekEnd = periodEnd(todayKey(), S.org.week_start_dow, S.org.week_length_days);
+  const week = await rpc('dashboard_summary', { p_from: periodStart(weekEnd, S.org.week_start_dow), p_to: todayKey(), p_employee: S.me.id }).catch(() => null);
+  let shiftCard;
+  if (!sh) {
+    shiftCard = `<section class="card hero-card">
+      <h2>Start today's shift</h2><p class="muted">${longDate(todayKey())}</p>
+      <form id="startForm" class="stack">
+        <label class="field">Petrol station<select name="station" required>
+          ${S.myStations.length ? S.myStations.map((s) => `<option value="${s.id}">${esc(s.name)}</option>`).join('') : '<option value="">No stations set up yet</option>'}
+        </select></label>
+        <label class="field">Cash float at start<input name="float" inputmode="decimal" placeholder="0.00" autocomplete="off"></label>
+        <button class="btn btn-primary btn-lg">Start shift</button>
+      </form>
+      <button class="link" data-action="day-off">Not working today? Mark a day off</button>
+    </section>`;
+  } else if (sh.status === 'day_off') {
+    shiftCard = `<section class="card"><h2>Day off</h2><p class="muted">${longDate(sh.business_date)} is marked as a day off.</p></section>`;
+  } else if (sh.status === 'closed') {
+    shiftCard = `<section class="card"><div class="row-between"><h2>Shift closed</h2><span class="chip good">Closed ${sh.closed_at ? timeOf(sh.closed_at) : ''}</span></div>
+      ${reconSummary(r)}<a class="btn btn-lg" href="#close">Paperwork &amp; details</a></section>`;
+  } else {
+    const st = S.stations.find((s) => s.id === sh.station_id);
+    shiftCard = `<section class="card hero-card">
+      <div class="row-between"><h2>On shift</h2><span class="chip good">Since ${timeOf(sh.opened_at)}</span></div>
+      <p class="muted">${esc(st?.name || 'No station')}</p>
+      <div class="kpis">${S.products.map((p) => kpi(esc(p.name), r?.units?.[p.code] ?? 0)).join('')}
+        ${kpi('Sales today', money(r?.expected_cents ?? 0))}${kpi('Commission today', money(r?.commission_cents ?? 0))}</div>
+      <div class="btn-row"><a class="btn btn-primary btn-lg" href="#sell">Record a sale</a><a class="btn btn-lg" href="#close">Close shift</a></div>
+    </section>`;
+  }
+  const notes = S.notifications.map((n) => `<li class="notif"><div><strong>${esc(n.title)}</strong>${n.body ? `<span class="muted">${esc(n.body)}</span>` : ''}</div>
+    <div class="notif-actions">${n.link ? `<a class="btn btn-sm" href="${esc(n.link)}">Open</a>` : ''}<button class="btn btn-sm btn-ghost" data-action="read-notif" data-id="${n.id}">Dismiss</button></div></li>`).join('');
+  view.innerHTML = `
+    ${shiftCard}
+    ${notes ? `<section class="card"><h2>Needs attention</h2><ul class="list">${notes}</ul></section>` : ''}
+    ${week ? `<section class="card"><div class="row-between"><h2>This week</h2><span class="muted small">to ${dayLabel(weekEnd)}</span></div>
+      <div class="kpis">${kpi('Commission', money(week.totals.commission_cents), 'before incentive')}${kpi('Sales', money(week.totals.expected_cents))}
+      ${S.products.map((p) => kpi(esc(p.name), week.units?.[p.code] ?? 0)).join('')}${kpi('Over / short', signedMoney(week.totals.variance_cents))}</div></section>` : ''}`;
+  const f = $('#startForm');
+  if (f) f.onsubmit = async (e) => {
+    e.preventDefault();
+    const btn = f.querySelector('button');
+    const flt = f.float.value.trim() ? parseMoney(f.float.value) : 0;
+    if (flt === null) return toast('Float must be an amount like 50 or 50.00', 'bad');
+    busy(btn, true);
+    try { await rpc('start_shift', { p_station: f.station.value || null, p_opening_float_cents: flt }); await loadShift(); location.hash = '#sell'; route(); } catch (err) { fail(err); } finally { busy(btn, false); }
+  };
+}
+
+function reconSummary(r) {
+  if (!r) return '';
+  const v = r.variance_cents;
+  return `<dl class="recon">
+    <dt>Sales (expected)</dt><dd>${money(r.expected_cents)}</dd>
+    <dt>Card (verified)</dt><dd>${money(r.card_cents)}</dd>
+    ${r.other_cents ? `<dt>Other payments</dt><dd>${money(r.other_cents)}</dd>` : ''}
+    <dt>Cash taken</dt><dd>${r.cash_sales_cents === null ? '<span class="muted">count needed</span>' : money(r.cash_sales_cents)}</dd>
+    <dt class="strong">Over / short</dt><dd class="strong ${v > 0 ? 'up' : v < 0 ? 'down' : ''}">${v === null ? '—' : v === 0 ? 'Balanced' : signedMoney(v)}</dd>
+    <dt>Commission</dt><dd>${money(r.commission_cents)}</dd>
+  </dl>
+  ${(r.flags || []).map((f) => `<p class="flag ${f.level}">${esc(f.message)}</p>`).join('')}`;
+}
+
+// ---------------------------------------------------------------- SELL
+function cartTotal() {
+  return S.products.reduce((t, p) => t + (S.cart[p.id] || 0) * (currentPrice(p.id, S.shift?.station_id) || 0), 0);
+}
+
+function renderSell() {
+  if (!S.shift || S.shift.status !== 'open') { view.innerHTML = `<section class="card"><h2>No open shift</h2><p class="muted">Start your shift on Home first.</p><a class="btn btn-primary btn-lg" href="#home">Go to Home</a></section>`; return; }
+  const aggregate = S.shift.entry_mode === 'aggregate';
+  const pending = outboxItems().filter((i) => i.args.p_shift === S.shift.id && i.fn === 'record_sale');
+  const total = cartTotal();
+  const tiles = S.products.map((p) => {
+    const price = currentPrice(p.id, S.shift.station_id);
+    const q = S.cart[p.id] || 0;
+    return `<div class="tile ${q ? 'on' : ''}">
+      <button class="tile-main" data-action="add" data-id="${p.id}" ${price === null ? 'disabled' : ''}>
+        <span class="tile-name">${esc(p.name)}</span><span class="tile-price">${price === null ? 'No price set' : money(price)}</span></button>
+      <div class="stepper">
+        <button class="step" data-action="dec" data-id="${p.id}" aria-label="One less ${esc(p.name)}">−</button>
+        <button class="qty" data-action="qty" data-id="${p.id}" aria-label="Type a quantity for ${esc(p.name)}">${q}</button>
+        <button class="step" data-action="add" data-id="${p.id}" aria-label="One more ${esc(p.name)}">+</button>
+      </div></div>`;
+  }).join('');
+  const recent = [
+    ...pending.map((i) => ({ pending: true, created_at: i.queuedAt, kind: i.args.p_kind, lines: i.args.p_lines, total: null })),
+    ...S.sales.slice(0, 25).map((s) => ({ ...s, total: s.lines.reduce((t, l) => t + l.qty * l.unit_price_cents - l.discount_cents, 0) * (s.kind === 'refund' ? -1 : 1) })),
+  ];
+  const nameOf = (l) => S.products.find((p) => p.id === l.product_id || p.code === l.code)?.name || '?';
+  view.innerHTML = `
+    ${aggregate ? `<p class="notice">This shift was entered as a day total. Undo it below to record individual sales.</p>` : ''}
+    <section class="card sell">
+      <div class="seg" role="radiogroup" aria-label="Type">
+        <button role="radio" aria-checked="${S.mode === 'sale'}" data-action="mode" data-mode="sale">Sale</button>
+        <button role="radio" aria-checked="${S.mode === 'refund'}" data-action="mode" data-mode="refund">Refund</button>
+        <button role="radio" aria-checked="${S.mode === 'aggregate'}" data-action="mode" data-mode="aggregate">Day total</button>
+      </div>
+      <div class="tiles">${tiles}</div>
+      ${S.mode === 'sale' ? `
+      <div class="seg pay" role="radiogroup" aria-label="Payment">
+        <button role="radio" aria-checked="${S.pay === 'cash'}" data-action="pay" data-pay="cash">Cash</button>
+        <button role="radio" aria-checked="${S.pay === 'card'}" data-action="pay" data-pay="card">Card</button>
+        <button role="radio" aria-checked="${S.pay === 'split'}" data-action="pay" data-pay="split">Split</button>
+      </div>
+      ${S.pay === 'split' ? `<label class="field">Card part<input id="splitCard" inputmode="decimal" value="${esc(S.splitCard)}" placeholder="0.00"></label><p class="muted small" id="splitHint"></p>` : ''}
+      <details class="discount"><summary>Discount</summary>
+        <div class="row-2"><label class="field">Amount off<input id="discAmt" inputmode="decimal" placeholder="0.00"></label>
+        <label class="field">Reason<input id="discWhy" placeholder="e.g. bundle deal"></label></div></details>` : ''}
+      ${S.mode === 'aggregate' ? '<p class="muted small">Use this only if you did not record sales one by one. Enter the whole day\'s units.</p>' : ''}
+      <button class="btn btn-primary btn-xl" data-action="record" ${total ? '' : 'disabled'}>
+        ${S.mode === 'refund' ? 'Refund' : S.mode === 'aggregate' ? 'Save day total' : 'Record sale'} ${total ? money(total) : ''}</button>
+    </section>
+    <section class="card"><div class="row-between"><h2>Today's sales</h2><span class="muted small">${S.sales.filter((s) => !s.voided_at).length} recorded</span></div>
+      <ul class="list">${recent.map((s) => `<li class="sale ${s.voided_at ? 'void' : ''}">
+        <div><strong>${(s.lines || []).map((l) => `${l.qty} × ${esc(nameOf(l))}`).join(', ')}</strong>
+        <span class="muted small">${timeOf(s.created_at)}${s.kind !== 'sale' ? ` · ${s.kind === 'refund' ? 'Refund' : 'Day total'}` : ''}${s.claimed_card_cents ? ' · card' : s.claimed_cash_cents ? ' · cash' : ''}${s.voided_at ? ` · undone: ${esc(s.void_reason)}` : ''}</span></div>
+        <div class="sale-right">${s.pending ? '<span class="chip warn">Not synced</span>' : `<span>${money(s.total)}</span>`}
+        ${!s.pending && !s.voided_at ? `<button class="btn btn-sm btn-ghost" data-action="void" data-id="${s.id}">Undo</button>` : ''}</div></li>`).join('') || '<li class="empty">No sales yet.</li>'}</ul></section>`;
+  const split = $('#splitCard');
+  if (split) {
+    const hint = () => { const c = parseMoney(split.value); $('#splitHint').textContent = c === null ? 'Enter the amount paid by card' : c > total ? 'Card part is more than the total' : `Cash part: ${money(total - c)}`; S.splitCard = split.value; };
+    split.oninput = hint; hint();
+  }
+}
+
+async function recordSale(btn) {
+  const lines = S.products.filter((p) => S.cart[p.id] > 0).map((p) => ({ product_id: p.id, qty: S.cart[p.id] }));
+  if (!lines.length) return;
+  const total = cartTotal();
+  let card = 0, cash = 0, discount = 0, reason = null;
+  if (S.mode === 'sale') {
+    const dAmt = $('#discAmt')?.value.trim();
+    if (dAmt) {
+      discount = parseMoney(dAmt); reason = $('#discWhy').value.trim();
+      if (discount === null || discount > total) return toast('Discount must be an amount up to the sale total', 'bad');
+      if (!reason) return toast('A discount needs a reason', 'bad');
+      lines[0].discount_cents = Math.min(discount, lines[0].qty * currentPrice(lines[0].product_id, S.shift.station_id));
+      if (lines[0].discount_cents < discount) return toast('Put the discount on a single product line', 'bad');
+    }
+    const net = total - discount;
+    if (S.pay === 'cash') cash = net; else if (S.pay === 'card') card = net;
+    else { card = parseMoney($('#splitCard').value); if (card === null || card > net) return toast('Enter a valid card part', 'bad'); cash = net - card; }
+  }
+  if (S.mode === 'aggregate' && !(await ask(`Save a day total of ${lines.map((l) => `${l.qty} ${S.products.find((p) => p.id === l.product_id).name}`).join(' and ')}? Only do this if you did not record sales one by one.`))) return;
+  busy(btn, true);
+  try {
+    const res = await write('record_sale', { p_shift: S.shift.id, p_client_id: uuid(), p_lines: lines, p_card_cents: card, p_cash_cents: cash, p_kind: S.mode, p_discount_reason: reason });
+    S.cart = {}; S.splitCard = '';
+    if (navigator.vibrate) navigator.vibrate(30);
+    toast(res.status === 'saved' ? `${S.mode === 'refund' ? 'Refund' : 'Sale'} saved` : 'No signal: saved on this phone, will sync automatically', res.status === 'saved' ? 'good' : 'warn');
+    if (S.mode !== 'sale') S.mode = 'sale';
+    if (res.status === 'saved') await loadShift();
+    renderSell();
+  } catch (e) { fail(e); busy(btn, false); }
+}
+
+// ---------------------------------------------------------------- RECEIPTS
+async function renderReceipts() {
+  if (!S.shift || S.shift.status === 'day_off') { view.innerHTML = `<section class="card"><h2>No shift today</h2><a class="btn btn-primary btn-lg" href="#home">Go to Home</a></section>`; return; }
+  const open = S.shift.status === 'open';
+  const [receipts, payments, queued] = await Promise.all([
+    select('receipts', (q) => q.eq('shift_id', S.shift.id).order('created_at', { ascending: false })),
+    select('payments', (q) => q.eq('shift_id', S.shift.id).is('voided_at', null).eq('source', 'manual')),
+    pendingUploads().catch(() => []),
+  ]);
+  const review = receipts.filter((r) => r.status === 'needs_review' || r.status === 'uploaded');
+  view.innerHTML = `
+    ${open ? `<section class="card"><h2>Add receipt photos</h2>
+      <p class="muted small">Take a photo of each EFTPOS receipt, or a settlement report. Amounts are read automatically, then you check them.</p>
+      <label class="btn btn-primary btn-xl file-btn">Take or choose photos<input id="receiptFiles" type="file" accept="image/*" capture="environment" multiple hidden></label>
+      <label class="check"><input type="checkbox" id="ocrToggle" ${S.ocr ? 'checked' : ''}> Read amounts automatically</label>
+      <div id="uploadProgress" class="stack"></div>
+      ${queued.length ? `<p class="flag warn">${queued.length} photo(s) waiting for signal to upload.</p>` : ''}
+    </section>` : ''}
+    ${review.length ? `<section class="card"><h2>Check these (${review.length})</h2><div class="stack">${review.map(receiptReview).join('')}</div></section>` : ''}
+    <section class="card"><h2>Confirmed</h2><ul class="list">
+      ${receipts.filter((r) => r.status === 'confirmed').map((r) => `<li class="sale"><div><strong>${money(r.is_refund ? -r.amount_cents : r.amount_cents)}</strong>
+        <span class="muted small">${r.kind === 'settlement' ? 'Settlement total (cross-check only)' : 'Card payment'}${r.provider ? ` · ${esc(r.provider)}` : ''}${r.txn_ref ? ` · ref ${esc(r.txn_ref)}` : ''}</span></div>
+        <button class="btn btn-sm btn-ghost" data-action="view-receipt" data-path="${esc(r.storage_path)}">Photo</button></li>`).join('')}
+      ${payments.map((p) => `<li class="sale"><div><strong>${money(p.amount_cents)}</strong><span class="muted small">Entered by hand · ${esc(p.note)}</span></div>
+        ${open ? `<button class="btn btn-sm btn-ghost" data-action="void-payment" data-id="${p.id}">Remove</button>` : ''}</li>`).join('')}
+      ${!receipts.some((r) => r.status === 'confirmed') && !payments.length ? '<li class="empty">Nothing confirmed yet.</li>' : ''}</ul></section>
+    ${open ? `<section class="card"><h2>Card payment without a receipt</h2>
+      <form id="manualPay" class="stack"><div class="row-2"><label class="field">Amount<input name="amount" inputmode="decimal" placeholder="0.00"></label>
+      <label class="field">Refund?<select name="refund"><option value="">No</option><option value="1">Yes</option></select></label></div>
+      <label class="field">Why there is no receipt<input name="note" placeholder="e.g. receipt printer out of paper"></label>
+      <button class="btn">Add payment</button></form></section>` : ''}`;
+  const files = $('#receiptFiles');
+  if (files) files.onchange = () => handleReceiptFiles([...files.files]);
+  const t = $('#ocrToggle'); if (t) t.onchange = () => { S.ocr = t.checked; };
+  const mp = $('#manualPay');
+  if (mp) mp.onsubmit = async (e) => {
+    e.preventDefault();
+    const amt = parseMoney(mp.amount.value);
+    if (!amt) return toast('Enter the amount', 'bad');
+    if (!mp.note.value.trim()) return toast('Explain why there is no receipt', 'bad');
+    try {
+      await write('add_payment', { p_shift: S.shift.id, p_client_id: uuid(), p_method: 'card', p_amount_cents: mp.refund.value ? -amt : amt, p_note: mp.note.value.trim() });
+      toast('Payment added', 'good'); await loadShift(); renderReceipts();
+    } catch (err) { fail(err); }
+  };
+}
+
+function receiptReview(r) {
+  const x = r.extraction || {};
+  const amount = r.amount_cents ?? x.amount_cents;
+  return `<form class="receipt" data-receipt="${r.id}">
+    <button type="button" class="thumb" data-action="view-receipt" data-path="${esc(r.storage_path)}">View photo</button>
+    ${x.notes?.length ? x.notes.map((n) => `<p class="flag warn">${esc(n)}</p>`).join('') : ''}
+    <div class="row-2">
+      <label class="field ${x.uncertain ? 'uncertain' : ''}">Amount${x.uncertain ? ' (check)' : ''}<input name="amount" inputmode="decimal" value="${amount ? (amount / 100).toFixed(2) : ''}" placeholder="Type the total"></label>
+      <label class="field">This is<select name="kind">
+        <option value="transaction" ${x.kind !== 'settlement' ? 'selected' : ''}>One card payment</option>
+        <option value="settlement" ${x.kind === 'settlement' ? 'selected' : ''}>Settlement / day total</option></select></label>
+    </div>
+    ${x.candidates?.length > 1 ? `<p class="muted small">Amounts seen: ${x.candidates.map((c) => money(c)).join(', ')}</p>` : ''}
+    <div class="row-2"><label class="field">Reference (optional)<input name="ref" value="${esc(x.txn_ref || '')}"></label>
+    <label class="field">Provider<input name="provider" value="${esc(x.provider || '')}" placeholder="e.g. Square"></label></div>
+    <label class="check"><input type="checkbox" name="refund" ${x.is_refund ? 'checked' : ''}> This is a refund</label>
+    <div class="btn-row"><button class="btn btn-primary" data-action="confirm-receipt">Confirm</button><button type="button" class="btn btn-ghost" data-action="reject-receipt" data-id="${r.id}">Not a receipt</button></div>
+  </form>`;
+}
+
+async function handleReceiptFiles(files) {
+  const box = $('#uploadProgress');
+  for (const file of files) {
+    const row = document.createElement('p'); row.className = 'muted small'; row.textContent = `${file.name}: preparing…`; box.append(row);
+    try {
+      const sha256 = await sha256Hex(file);
+      const blob = await compressImage(file);
+      let ocr = null;
+      if (S.ocr) { row.textContent = `${file.name}: reading amounts…`; ocr = await readReceipt(blob); if (!ocr) row.textContent = `${file.name}: could not read automatically; check by hand`; }
+      row.textContent = `${file.name}: uploading…`;
+      const item = { shiftId: S.shift.id, orgId: S.org.id, employeeId: S.me.id, blob, sha256, ocr };
+      try {
+        const res = await uploadReceipt(item);
+        row.textContent = res.duplicate ? `${file.name}: already uploaded before (duplicate ignored)` : `${file.name}: uploaded`;
+      } catch (e) {
+        if (!e.offline) throw e;
+        await queueUpload(item);
+        row.textContent = `${file.name}: no signal, will upload automatically`;
+      }
+    } catch (e) { row.textContent = `${file.name}: ${e.message}`; row.className = 'flag bad'; }
+  }
+  renderReceipts();
+}
+
+// ---------------------------------------------------------------- CLOSE
+async function renderClose() {
+  if (!S.shift || S.shift.status === 'day_off') { view.innerHTML = `<section class="card"><h2>No shift today</h2><a class="btn btn-primary btn-lg" href="#home">Go to Home</a></section>`; return; }
+  const sh = S.shift; const r = S.recon; const open = sh.status === 'open';
+  const moves = await select('cash_movements', (q) => q.eq('shift_id', sh.id).is('voided_at', null).order('created_at'));
+  const [job] = await select('submission_jobs', (q) => q.eq('shift_id', sh.id));
+  view.innerHTML = `
+    <section class="card"><div class="row-between"><h2>${open ? 'Close your shift' : 'Shift summary'}</h2><span class="chip ${open ? '' : 'good'}">${open ? 'Open' : 'Closed'}</span></div>
+      ${reconSummary(r)}</section>
+    ${open ? `<section class="card"><h2>Cash</h2>
+      <form id="cashForm" class="stack">
+        <div class="row-2"><label class="field">Float at start<input name="float" inputmode="decimal" value="${(sh.opening_float_cents / 100).toFixed(2)}"></label>
+        <label class="field">Cash in hand now<input name="count" inputmode="decimal" value="${sh.closing_cash_count_cents === null ? '' : (sh.closing_cash_count_cents / 100).toFixed(2)}" placeholder="Count it"></label></div>
+        <button class="btn">Save cash count</button></form>
+      <h3>Cash handed over or paid out</h3>
+      <ul class="list">${moves.map((m) => `<li class="sale"><div><strong>${money(m.amount_cents)}</strong><span class="muted small">${({ handover: 'Handed to manager', expense: 'Paid out', other_out: 'Taken out', other_in: 'Put in (not a sale)', float_in: 'Extra float' })[m.kind]}${m.note ? ` · ${esc(m.note)}` : ''}</span></div>
+        <button class="btn btn-sm btn-ghost" data-action="void-cash" data-id="${m.id}">Remove</button></li>`).join('') || '<li class="empty">None</li>'}</ul>
+      <form id="moveForm" class="stack"><div class="row-2"><label class="field">Type<select name="kind">
+        <option value="handover">Handed to manager</option><option value="expense">Paid out (expense)</option>
+        <option value="float_in">Extra float added</option><option value="other_in">Cash put in (not a sale)</option><option value="other_out">Cash taken out</option></select></label>
+        <label class="field">Amount<input name="amount" inputmode="decimal" placeholder="0.00"></label></div>
+        <label class="field">Note<input name="note" placeholder="Who / why"></label><button class="btn">Add</button></form>
+    </section>
+    <section class="card"><label class="field">Notes for today (optional)<textarea id="shiftNotes" rows="2">${esc(sh.notes || '')}</textarea></label>
+      <button class="btn btn-primary btn-xl" data-action="close-shift">Close shift</button></section>` : ''}
+    ${!open ? paperworkCard(job) : ''}`;
+  const cf = $('#cashForm');
+  if (cf) cf.onsubmit = async (e) => {
+    e.preventDefault();
+    const count = parseMoney(cf.count.value); const flt = parseMoney(cf.float.value || '0');
+    if (count === null || flt === null) return toast('Enter amounts like 120 or 120.50 (0 if none)', 'bad');
+    try { await rpc('set_cash_count', { p_shift: sh.id, p_closing_cash_cents: count, p_opening_float_cents: flt }); await loadShift(); renderClose(); toast('Cash count saved', 'good'); } catch (err) { fail(err); }
+  };
+  const mf = $('#moveForm');
+  if (mf) mf.onsubmit = async (e) => {
+    e.preventDefault();
+    const amt = parseMoney(mf.amount.value);
+    if (!amt) return toast('Enter the amount', 'bad');
+    try { await write('add_cash_movement', { p_shift: sh.id, p_client_id: uuid(), p_kind: mf.kind.value, p_amount_cents: amt, p_note: mf.note.value.trim() || null }); await loadShift(); renderClose(); } catch (err) { fail(err); }
+  };
+}
+
+function paperworkCard(job) {
+  if (!job) return '';
+  const label = { draft: 'Not set up yet', ready: 'Ready to submit', queued: 'Queued', submitting: 'Submitting', submitted: 'Submitted', uncertain: 'Check needed', failed: 'Failed', attention: 'Needs attention' }[job.status];
+  return `<section class="card"><div class="row-between"><h2>Daily paperwork</h2><span class="chip ${job.status === 'submitted' ? 'good' : 'warn'}">${label}</span></div>
+    ${job.status === 'submitted' ? `<p class="muted">Submitted ${new Date(job.submitted_at).toLocaleString('en-AU')}${job.external_ref === 'person-confirmed' ? ', confirmed by you' : ''}.</p>` : ''}
+    ${job.last_error ? `<p class="flag warn">${esc(job.last_error)}</p>` : ''}
+    ${['ready', 'draft', 'failed'].includes(job.status) ? `<p class="muted small">This opens the official Google Form already filled in from today's numbers. Check it, press Submit, and come back.</p>
+      <button class="btn btn-primary btn-lg" data-action="open-form">Open the filled-in form</button>
+      <button class="btn btn-lg" data-action="confirm-form" ${job.prefill_url ? '' : 'disabled'}>I submitted it and saw "response recorded"</button>` : ''}
+    ${['failed', 'attention', 'uncertain'].includes(job.status) ? '<button class="btn" data-action="retry-form">Retry</button>' : ''}
+  </section>`;
+}
+
+// ---------------------------------------------------------------- HISTORY
+async function renderHistory() {
+  const from = addDays(todayKey(), -62);
+  const shifts = await select('shifts', (q) => q.eq('employee_id', S.me.id).gte('business_date', from).neq('status', 'cancelled').order('business_date', { ascending: false }));
+  const ids = shifts.map((s) => s.id);
+  const [snaps, jobs] = ids.length ? await Promise.all([
+    select('reconciliation_snapshots', (q) => q.in('shift_id', ids).order('created_at', { ascending: false })),
+    select('submission_jobs', (q) => q.in('shift_id', ids)),
+  ]) : [[], []];
+  const byDate = new Map(shifts.map((s) => [s.business_date, s]));
+  const missing = [];
+  for (let k = addDays(todayKey(), -1); k >= addDays(todayKey(), -14); k = addDays(k, -1)) if (!byDate.has(k)) missing.push(k);
+  view.innerHTML = `
+    ${missing.length ? `<section class="card"><h2>Days with no record</h2><p class="muted small">Every day needs a shift or a day off before the week can be invoiced.</p>
+      <ul class="list">${missing.map((k) => `<li class="sale"><span>${longDate(k)}</span><button class="btn btn-sm" data-action="mark-off" data-date="${k}">Day off</button></li>`).join('')}</ul></section>` : ''}
+    <section class="card"><h2>History</h2><ul class="list">${shifts.map((s) => {
+      const snap = snaps.find((x) => x.shift_id === s.id); const job = jobs.find((j) => j.shift_id === s.id);
+      return `<li class="sale" data-action="shift-detail" data-id="${s.id}" tabindex="0" role="button">
+        <div><strong>${dayLabel(s.business_date)}</strong><span class="muted small">${s.status === 'day_off' ? 'Day off' : s.status === 'open' ? 'Open' : `${Object.entries(snap?.units || {}).map(([k, v]) => `${v} ${k}`).join(' · ')}${s.legacy ? ' · imported' : ''}`}</span></div>
+        <div class="sale-right">${snap ? `<span>${money(snap.expected_cents)}</span><span class="small ${snap.variance_cents > 0 ? 'up' : snap.variance_cents < 0 ? 'down' : 'muted'}">${snap.variance_cents ? signedMoney(snap.variance_cents) : 'balanced'}</span>` : ''}
+        ${job && job.status !== 'submitted' ? '<span class="chip warn">Paperwork</span>' : ''}</div></li>`;
+    }).join('') || '<li class="empty">Nothing yet.</li>'}</ul></section>`;
+}
+
+async function shiftDetail(id) {
+  const [s] = await select('shifts', (q) => q.eq('id', id));
+  const r = s.status === 'day_off' ? null : await rpc('compute_reconciliation', { p_shift: id });
+  const corr = await select('correction_requests', (q) => q.eq('shift_id', id).order('created_at', { ascending: false }));
+  const d = $('#sheet');
+  $('#sheetBody').innerHTML = `<h2>${longDate(s.business_date)}</h2>${reconSummary(r)}
+    ${corr.map((c) => `<p class="flag ${c.status === 'open' ? 'warn' : 'info'}">Correction ${c.status}: ${esc(c.message)}</p>`).join('')}
+    ${s.legacy ? '<p class="muted small">Imported from the earlier sales log.</p>' : `
+    <form id="corrForm" class="stack"><label class="field">Something wrong? Ask for a correction<textarea name="msg" rows="2" placeholder="What needs changing"></textarea></label><button class="btn">Send request</button></form>
+    ${isManager() && s.status === 'closed' ? `<button class="btn btn-ghost" data-action="reopen" data-id="${s.id}">Reopen shift (manager)</button>` : ''}`}`;
+  d.showModal();
+  const f = $('#corrForm');
+  if (f) f.onsubmit = async (e) => { e.preventDefault(); try { await rpc('request_correction', { p_shift: id, p_message: f.msg.value }); toast('Request sent to your manager', 'good'); d.close(); } catch (err) { fail(err); } };
+}
+
+// ---------------------------------------------------------------- INVOICES
+async function renderInvoices(selectedEnd) {
+  const end = selectedEnd || periodEnd(addDays(todayKey(), -1), S.org.week_start_dow, S.org.week_length_days);
+  const ends = []; for (let i = 0, k = periodEnd(todayKey(), S.org.week_start_dow, S.org.week_length_days); i < 10; i++, k = addDays(k, -7)) ends.push(k);
+  const [invs, profile] = await Promise.all([
+    select('invoices', (q) => q.eq('employee_id', S.me.id).order('period_end', { ascending: false })),
+    select('invoice_profiles', (q) => q.eq('employee_id', S.me.id)),
+  ]);
+  const inv = invs.find((i) => i.period_end === end && i.status !== 'void');
+  const lines = inv ? await select('invoice_lines', (q) => q.eq('invoice_id', inv.id).order('position')) : [];
+  const inc = await select('weekly_adjustments', (q) => q.eq('employee_id', S.me.id).eq('period_end', end).eq('kind', 'incentive'));
+  view.innerHTML = `
+    <section class="card"><div class="row-between"><h2>Invoice</h2>
+      <select id="weekPick" aria-label="Week">${ends.map((k) => `<option value="${k}" ${k === end ? 'selected' : ''}>w/e ${dayLabel(k)}</option>`).join('')}</select></div>
+      ${!profile.length ? '<p class="flag block">Add your invoice details in Settings first.</p>' : ''}
+      ${inv ? `<div class="row-between"><span class="chip ${inv.status === 'paid' ? 'good' : inv.status === 'draft' ? '' : 'warn'}">${inv.status === 'draft' ? 'Draft' : `#${inv.number} · ${inv.status}`}</span>
+        <span class="muted small">${dayLabel(inv.period_start)} – ${dayLabel(inv.period_end)}</span></div>` : ''}
+      ${!inv || inv.status === 'draft' ? `<form id="incForm" class="row-2 inline-form"><label class="field">This week's incentive<input name="inc" inputmode="decimal" value="${inc[0] ? (inc[0].amount_cents / 100).toFixed(2) : ''}" placeholder="0.00"></label><button class="btn">Save</button></form>` : ''}
+      ${inv ? `<div class="table-wrap"><table><thead><tr><th>Item</th><th>Qty</th><th>Rate</th><th>Amount</th></tr></thead><tbody>
+        ${lines.map((l) => `<tr><th>${esc(l.item)}</th><td>${l.qty}</td><td>${money(l.rate_cents)}</td><td class="${l.amount_cents < 0 ? 'down' : ''}">${money(l.amount_cents)}</td></tr>`).join('')}</tbody>
+        <tfoot>${inv.gst_cents ? `<tr><th>GST</th><td></td><td></td><td>${money(inv.gst_cents)}</td></tr>` : ''}<tr><th>Total</th><td></td><td></td><td>${money(inv.total_cents)}</td></tr></tfoot></table></div>
+        ${(inv.flags || []).map((f) => `<p class="flag ${f.level}">${esc(f.message)}</p>`).join('')}` : '<p class="muted">No invoice for this week yet.</p>'}
+      <div class="btn-row">
+        ${!inv || inv.status === 'draft' ? `<button class="btn" data-action="build-invoice" data-end="${end}">${inv ? 'Refresh' : 'Build draft'}</button>` : ''}
+        ${inv?.status === 'draft' ? `<button class="btn btn-primary" data-action="issue-invoice" data-id="${inv.id}">Issue invoice</button>` : ''}
+        ${inv && inv.status !== 'draft' ? `<button class="btn btn-primary" data-action="pdf-invoice" data-id="${inv.id}">Download PDF</button>` : ''}
+        ${inv && ['issued', 'overdue'].includes(inv.status) ? `<button class="btn" data-action="paid-invoice" data-id="${inv.id}">Mark paid</button><button class="btn btn-ghost" data-action="revise-invoice" data-id="${inv.id}">Correct it</button>` : ''}
+      </div></section>
+    <section class="card"><h2>All invoices</h2><ul class="list">${invs.filter((i) => i.status !== 'draft').map((i) => `<li class="sale" data-action="pick-week" data-end="${i.period_end}" role="button" tabindex="0">
+      <div><strong>#${i.number}${i.revision > 1 ? ` (rev ${i.revision})` : ''}</strong><span class="muted small">w/e ${dayLabel(i.period_end)} · ${i.status}</span></div><span>${money(i.total_cents)}</span></li>`).join('') || '<li class="empty">None issued yet.</li>'}</ul></section>`;
+  $('#weekPick').onchange = (e) => renderInvoices(e.target.value);
+  const f = $('#incForm');
+  if (f) f.onsubmit = async (e) => {
+    e.preventDefault();
+    const c = parseMoney(f.inc.value || '');
+    if (c === null) return toast('Enter the incentive ($0 if none)', 'bad');
+    try { await rpc('add_weekly_adjustment', { p_period_end: end, p_kind: 'incentive', p_amount_cents: c }); await rpc('generate_invoice', { p_period_end: end }); renderInvoices(end); toast('Incentive saved', 'good'); } catch (err) { fail(err); }
+  };
+}
+
+async function downloadInvoice(id) {
+  const [inv] = await select('invoices', (q) => q.eq('id', id));
+  if (!inv?.snapshot) return toast('Issue the invoice first', 'bad');
+  const blob = await invoicePdf({ number: inv.number, date: invoiceDate(inv.issue_date), profile: inv.snapshot.profile, lines: inv.snapshot.lines,
+    subtotal_cents: inv.subtotal_cents, gst_cents: inv.gst_cents, total_cents: inv.total_cents });
+  const name = `Invoice-${inv.number}.pdf`;
+  const file = new File([blob], name, { type: 'application/pdf' });
+  uploadInvoicePdf({ orgId: S.org.id, employeeId: inv.employee_id, invoiceId: inv.id, number: inv.number, blob }).catch(() => {});
+  if (navigator.canShare?.({ files: [file] })) { try { await navigator.share({ files: [file], title: name }); return; } catch { /* fall back to download */ } }
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+
+// ---------------------------------------------------------------- TEAM (managers)
+async function renderTeam(range = 'week', employee = '', station = '') {
+  if (!isManager()) { location.hash = '#home'; return; }
+  const t = todayKey();
+  const we = periodEnd(t, S.org.week_start_dow, S.org.week_length_days);
+  const ranges = { today: [t, t], week: [periodStart(we, S.org.week_start_dow), t], last: [addDays(periodStart(we, S.org.week_start_dow), -7), addDays(periodStart(we, S.org.week_start_dow), -1)], month: [`${t.slice(0, 8)}01`, t], '90': [addDays(t, -89), t] };
+  const [from, to] = ranges[range];
+  const [d, emps, corr] = await Promise.all([
+    rpc('dashboard_summary', { p_from: from, p_to: to, p_employee: employee || null, p_station: station || null }),
+    select('employees', (q) => q.eq('active', true).order('full_name')),
+    select('correction_requests', (q) => q.eq('status', 'open').order('created_at')),
+  ]);
+  const tt = d.totals; const max = Math.max(1, ...d.by_day.map((x) => x.revenue_cents));
+  view.innerHTML = `
+    <section class="card filters">
+      <div class="seg" role="radiogroup">${Object.entries({ today: 'Today', week: 'This week', last: 'Last week', month: 'Month', 90: '90 days' }).map(([k, v]) => `<button role="radio" aria-checked="${k === range}" data-action="team-range" data-range="${k}">${v}</button>`).join('')}</div>
+      <div class="row-2"><select id="fEmp"><option value="">All staff</option>${emps.map((e) => `<option value="${e.id}" ${e.id === employee ? 'selected' : ''}>${esc(e.full_name)}</option>`).join('')}</select>
+      <select id="fSt"><option value="">All stations</option>${S.stations.map((s) => `<option value="${s.id}" ${s.id === station ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select></div>
+      <p class="muted small">${longDate(from)} – ${longDate(to)} · actual recorded figures only</p></section>
+    <section class="kpis wide">${kpi('Sales', money(tt.expected_cents))}${kpi('Commission', money(tt.commission_cents))}
+      ${S.products.map((p) => kpi(esc(p.name), d.units?.[p.code] ?? 0)).join('')}${kpi('Card', money(tt.card_cents))}${kpi('Cash', money(tt.cash_cents))}
+      ${kpi('Over / short', signedMoney(tt.variance_cents))}${kpi('Sales / hour', tt.hours ? money(Math.round(tt.expected_cents / tt.hours)) : '—', tt.hours ? `${tt.hours} h logged in app` : 'no timed shifts')}</section>
+    ${corr.length ? `<section class="card"><h2>Correction requests</h2><ul class="list">${corr.map((c) => `<li class="sale"><div><strong>${esc(emps.find((e) => e.id === c.requested_by)?.full_name || '')}</strong><span class="muted small">${esc(c.message)}</span></div>
+      <div class="btn-row"><button class="btn btn-sm" data-action="corr" data-id="${c.id}" data-ok="1">Approve &amp; reopen</button><button class="btn btn-sm btn-ghost" data-action="corr" data-id="${c.id}" data-ok="">Reject</button></div></li>`).join('')}</ul></section>` : ''}
+    <section class="card"><h2>Sales by day</h2><div class="bars">${d.by_day.map((x) => `<div class="bar" style="--h:${Math.round((x.revenue_cents / max) * 100)}%" title="${dayLabel(x.date)}: ${money(x.revenue_cents)}"><span>${dayLabel(x.date).split(' ')[1]}</span></div>`).join('') || '<p class="empty">No sales in this range.</p>'}</div></section>
+    ${d.by_employee ? `<section class="card"><h2>${S.org.leaderboard_enabled ? 'Leaderboard' : 'By person'}</h2><div class="table-wrap"><table><thead><tr><th>Name</th><th>Sales</th><th>Units</th><th>Commission</th></tr></thead><tbody>
+      ${d.by_employee.map((e) => `<tr><th>${esc(e.name)}</th><td>${money(e.revenue_cents)}</td><td>${e.units}</td><td>${money(e.commission_cents)}</td></tr>`).join('')}</tbody></table></div></section>` : ''}
+    <section class="card"><h2>By station</h2><div class="table-wrap"><table><thead><tr><th>Station</th><th>Sales</th><th>Units</th></tr></thead><tbody>
+      ${d.by_station.map((s) => `<tr><th>${esc(s.name)}</th><td>${money(s.revenue_cents)}</td><td>${s.units}</td></tr>`).join('')}</tbody></table></div>
+      <p class="muted small">Paperwork: ${Object.entries(d.paperwork).map(([k, v]) => `${v} ${k}`).join(', ') || 'none'} · Invoices pending: ${d.pending_invoices}</p></section>`;
+  $('#fEmp').onchange = (e) => renderTeam(range, e.target.value, station);
+  $('#fSt').onchange = (e) => renderTeam(range, employee, e.target.value);
+  view.dataset.team = JSON.stringify({ employee, station });
+}
+
+// ---------------------------------------------------------------- SETTINGS & ADMIN
+async function renderSettings() {
+  const [profile] = await select('invoice_profiles', (q) => q.eq('employee_id', S.me.id));
+  const p = profile || {};
+  const stock = S.org.inventory_enabled ? await rpc('stock_levels', {}).catch(() => []) : null;
+  view.innerHTML = `
+    <section class="card"><h2>${esc(S.me.full_name)}</h2><p class="muted small">${esc(S.me.invite_email)} · ${S.me.role}</p>
+      <div class="btn-row"><button class="btn" data-action="sign-out">Sign out</button>${isAdmin() ? '<a class="btn" href="#admin">Admin</a>' : ''}</div></section>
+    ${stock ? `<section class="card"><h2>My stock</h2><ul class="list">${stock.map((s) => `<li class="sale"><span>${esc(s.product_name)}</span><strong>${s.on_hand}</strong></li>`).join('')}</ul>
+      <form id="stockForm" class="stack"><div class="row-2"><select name="product">${S.products.map((p2) => `<option value="${p2.code}">${esc(p2.name)}</option>`).join('')}</select>
+      <select name="kind"><option value="received">Received</option><option value="opening">Opening stock</option><option value="damaged">Damaged</option><option value="demo">Used for demo</option><option value="transfer_out">Transferred out</option><option value="transfer_in">Transferred in</option><option value="count_adjust">Count correction (+/-)</option></select></div>
+      <div class="row-2"><input name="qty" inputmode="numeric" placeholder="Qty"><input name="note" placeholder="Note"></div><button class="btn">Record</button></form></section>` : ''}
+    <section class="card"><h2>Invoice details</h2><p class="muted small">Printed on your weekly invoices. Only you and administrators can see these.</p>
+      <form id="profileForm" class="stack">
+        <label class="field">Your legal or business name<input name="legal_name" value="${esc(p.legal_name || S.me.full_name)}" required></label>
+        <label class="field">Your ABN<input name="abn" inputmode="numeric" value="${esc(p.abn || '')}"></label>
+        <label class="field">Bill to<input name="bill_to_name" value="${esc(p.bill_to_name || '')}" required></label>
+        <label class="field">Bill-to ABN<input name="bill_to_abn" inputmode="numeric" value="${esc(p.bill_to_abn || '')}"></label>
+        <label class="field">Bill-to address<input name="bill_to_address" value="${esc(p.bill_to_address || '')}"></label>
+        <div class="row-2"><label class="field">Next invoice #<input name="next" inputmode="numeric" value="${esc(p.next_invoice_number || 1)}"></label>
+        <label class="field">Payment terms (days)<input name="terms" inputmode="numeric" value="${esc(p.payment_terms_days || 7)}"></label></div>
+        <label class="check"><input type="checkbox" name="gst" ${p.gst_registered ? 'checked' : ''}> Registered for GST (adds 10%)</label>
+        <button class="btn btn-primary">Save details</button></form></section>`;
+  $('#profileForm').onsubmit = async (e) => {
+    e.preventDefault(); const f = e.target;
+    try {
+      await rpc('upsert_invoice_profile', { p_profile: { legal_name: f.legal_name.value, abn: f.abn.value.replace(/\s/g, '') || null, bill_to_name: f.bill_to_name.value,
+        bill_to_abn: f.bill_to_abn.value || null, bill_to_address: f.bill_to_address.value || null, next_invoice_number: +f.next.value || 1,
+        payment_terms_days: +f.terms.value || 7, gst_registered: f.gst.checked } });
+      toast('Saved', 'good');
+    } catch (err) { fail(err); }
+  };
+  const sf = $('#stockForm');
+  if (sf) sf.onsubmit = async (e) => {
+    e.preventDefault();
+    try { await rpc('record_inventory', { p_product_code: sf.product.value, p_kind: sf.kind.value, p_qty: parseInt(sf.qty.value, 10), p_note: sf.note.value || null }); toast('Recorded', 'good'); renderSettings(); } catch (err) { fail(err); }
+  };
+}
+
+const FORM_SOURCES = ['business_date', 'business_date_dmy', 'employee_name', 'employee_email', 'station_name', 'station_region', 'ww_units', 'mf_units',
+  'card_total', 'cash_total', 'actual_total', 'expected_total', 'variance', 'commission', 'handed_over', 'notes'];
+
+async function renderAdmin() {
+  if (!isAdmin()) { location.hash = '#home'; return; }
+  const [emps, assignments, forms, audit, comm] = await Promise.all([
+    select('employees', (q) => q.order('full_name')), select('employee_stations'),
+    select('form_configs', (q) => q.order('created_at', { ascending: false })),
+    select('audit_log', (q) => q.order('at', { ascending: false }).limit(30)),
+    select('commission_rules', (q) => q.order('effective_from', { ascending: false })),
+  ]);
+  const o = S.org; const form = forms[0];
+  const curComm = (pid) => comm.filter((c) => c.product_id === pid && !c.employee_id && c.effective_from <= todayKey())[0]?.rate_cents;
+  view.innerHTML = `
+    <section class="card"><h2>Staff</h2><ul class="list">${emps.map((e) => `<li class="sale"><div><strong>${esc(e.full_name)}</strong><span class="muted small">${esc(e.invite_email)} · ${e.role}${e.user_id ? '' : ' · not signed up yet'}${e.active ? '' : ' · inactive'}</span></div></li>`).join('')}</ul>
+      <form id="empForm" class="stack"><h3>Invite or update someone</h3><div class="row-2"><input name="email" type="email" placeholder="Email" required><input name="name" placeholder="Full name" required></div>
+      <div class="row-2"><select name="role"><option value="rep">Sales rep</option><option value="manager">Manager</option><option value="admin">Administrator</option></select>
+      <select name="manager"><option value="">No manager</option>${emps.filter((e) => e.role !== 'rep').map((e) => `<option value="${e.id}">${esc(e.full_name)}</option>`).join('')}</select></div>
+      <label class="check"><input type="checkbox" name="active" checked> Active</label><button class="btn">Save person</button>
+      <p class="muted small">They then open the app and choose "Create your account" with this email.</p></form></section>
+    <section class="card"><h2>Petrol stations</h2>
+      <div class="table-wrap"><table><thead><tr><th>Station</th>${emps.filter((e) => e.role === 'rep' || e.role === 'admin').map((e) => `<th>${esc(e.full_name.split(' ')[0])}</th>`).join('')}</tr></thead><tbody>
+      ${S.stations.map((s) => `<tr><th>${esc(s.name)}<span class="muted small"> ${esc(s.region || '')}</span></th>${emps.filter((e) => e.role === 'rep' || e.role === 'admin').map((e) => `<td><input type="checkbox" aria-label="${esc(e.full_name)} at ${esc(s.name)}" data-action="assign" data-emp="${e.id}" data-st="${s.id}" ${assignments.some((a) => a.employee_id === e.id && a.station_id === s.id) ? 'checked' : ''}></td>`).join('')}</tr>`).join('')}
+      </tbody></table></div><p class="muted small">Someone with no ticks can work at any station.</p>
+      <form id="stForm" class="stack"><div class="row-2"><input name="name" placeholder="Station name" required><input name="region" placeholder="Region"></div><input name="address" placeholder="Address"><button class="btn">Add station</button></form></section>
+    <section class="card"><h2>Prices &amp; commission</h2><p class="muted small">New rates apply from the date you choose. Past sales keep the rates they were recorded with.</p>
+      <div class="table-wrap"><table><thead><tr><th>Product</th><th>Price now</th><th>Commission now</th></tr></thead><tbody>
+      ${S.products.map((p) => `<tr><th>${esc(p.name)}</th><td>${money(currentPrice(p.id, null))}</td><td>${money(curComm(p.id))}</td></tr>`).join('')}</tbody></table></div>
+      <form id="rateForm" class="stack"><div class="row-2"><select name="product">${S.products.map((p) => `<option value="${p.code}">${esc(p.name)}</option>`).join('')}</select>
+      <select name="what"><option value="price">Retail price</option><option value="commission">Commission per unit</option></select></div>
+      <div class="row-2"><input name="amount" inputmode="decimal" placeholder="Amount e.g. 25.00" required><input name="from" type="date" value="${todayKey()}" required></div>
+      <select name="employee"><option value="">Everyone</option>${emps.map((e) => `<option value="${e.id}">${esc(e.full_name)} only (commission)</option>`).join('')}</select>
+      <button class="btn">Save new rate</button></form>
+      <form id="prodForm" class="stack"><h3>Add a product</h3><div class="row-2"><input name="code" placeholder="Code e.g. SP" required><input name="name" placeholder="Name" required></div><button class="btn">Add product</button></form></section>
+    <section class="card"><h2>Company settings</h2><form id="orgForm" class="stack">
+      <div class="row-2"><label class="field">Week starts<select name="start">${['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'].map((d, i) => `<option value="${i + 1}" ${o.week_start_dow === i + 1 ? 'selected' : ''}>${d}</option>`).join('')}</select></label>
+      <label class="field">Working days<select name="len">${[5, 6, 7].map((n) => `<option ${o.week_length_days === n ? 'selected' : ''}>${n}</option>`).join('')}</select></label></div>
+      <label class="field">Overs and shortages on invoices<select name="variance">
+        <option value="all" ${o.variance_to_commission === 'all' ? 'selected' : ''}>Paid / deducted in full as "Extras" (current practice)</option>
+        <option value="overs_only" ${o.variance_to_commission === 'overs_only' ? 'selected' : ''}>Overs paid, shortages not deducted</option>
+        <option value="none" ${o.variance_to_commission === 'none' ? 'selected' : ''}>Not on invoices (manager adjustments only)</option></select></label>
+      <label class="field">Flag a shift when over/short by at least<input name="alert" inputmode="decimal" value="${(o.variance_alert_cents / 100).toFixed(2)}"></label>
+      <label class="check"><input type="checkbox" name="inv" ${o.inventory_enabled ? 'checked' : ''}> Track stock</label>
+      <label class="check"><input type="checkbox" name="lb" ${o.leaderboard_enabled ? 'checked' : ''}> Team leaderboard</label>
+      <button class="btn">Save settings</button></form></section>
+    <section class="card"><h2>Google Form paperwork</h2>
+      ${form ? `<p class="muted small">${esc(form.name)} · ${form.is_test ? 'TEST form' : 'LIVE form'} · ${form.verified_at ? 'verified' : 'not verified yet'}</p>` : '<p class="flag warn">Not set up. Until it is, closed shifts wait as "Not set up yet".</p>'}
+      <form id="formCfg" class="stack">
+        <label class="field">Respondent link (ends in /viewform)<input name="url" value="${esc(form?.form_url || '')}" placeholder="https://docs.google.com/forms/d/e/…/viewform"></label>
+        <label class="field">Name<input name="name" value="${esc(form?.name || 'Daily paperwork')}"></label>
+        <label class="check"><input type="checkbox" name="test" ${!form || form.is_test ? 'checked' : ''}> This is a test copy of the form</label>
+        <p class="muted small">For each question: its field id (entry.123…, from the form's "Get pre-filled link"), its label, and where the answer comes from.</p>
+        <div id="mapRows" class="stack">${(form?.field_map?.length ? form.field_map : [{ entry: '', label: '', source: 'business_date' }]).map(mapRow).join('')}</div>
+        <button type="button" class="btn btn-ghost" data-action="add-map-row">Add question</button>
+        <div class="btn-row"><button class="btn">Save mapping</button>${form && !form.verified_at ? `<button type="button" class="btn btn-primary" data-action="verify-form" data-id="${form.id}">I checked it: mark verified</button>` : ''}</div>
+      </form></section>
+    <section class="card"><h2>Recent changes</h2><ul class="list">${audit.map((a) => `<li class="sale"><div><strong>${esc(a.table_name)} ${a.action}</strong><span class="muted small">${new Date(a.at).toLocaleString('en-AU')}</span></div></li>`).join('')}</ul></section>`;
+
+  $('#empForm').onsubmit = async (e) => { e.preventDefault(); const f = e.target;
+    try { await rpc('admin_upsert_employee', { p_email: f.email.value, p_full_name: f.name.value, p_role: f.role.value, p_manager: f.manager.value || null, p_active: f.active.checked }); toast('Saved', 'good'); renderAdmin(); } catch (err) { fail(err); } };
+  $('#stForm').onsubmit = async (e) => { e.preventDefault(); const f = e.target;
+    try { await rpc('admin_upsert_station', { p_name: f.name.value, p_region: f.region.value || null, p_address: f.address.value || null }); await loadBase(); renderAdmin(); } catch (err) { fail(err); } };
+  $('#rateForm').onsubmit = async (e) => { e.preventDefault(); const f = e.target; const c = parseMoney(f.amount.value);
+    if (c === null) return toast('Enter an amount', 'bad');
+    if (!(await ask(`Set ${f.what.value} for ${f.product.value} to ${money(c)} from ${longDate(f.from.value)}? Sales before that date are not affected.`))) return;
+    try {
+      if (f.what.value === 'price') await rpc('admin_set_price', { p_product_code: f.product.value, p_price_cents: c, p_effective_from: f.from.value });
+      else await rpc('admin_set_commission', { p_product_code: f.product.value, p_rate_cents: c, p_effective_from: f.from.value, p_employee: f.employee.value || null });
+      await loadBase(); renderAdmin(); toast('Rate saved', 'good');
+    } catch (err) { fail(err); } };
+  $('#prodForm').onsubmit = async (e) => { e.preventDefault(); const f = e.target;
+    try { await rpc('admin_upsert_product', { p_code: f.code.value, p_name: f.name.value, p_sort_order: S.products.length + 1 }); await loadBase(); renderAdmin(); toast('Product added. Set its price and commission.', 'good'); } catch (err) { fail(err); } };
+  $('#orgForm').onsubmit = async (e) => { e.preventDefault(); const f = e.target; const a = parseMoney(f.alert.value);
+    try { await rpc('admin_update_org', { p_settings: { week_start_dow: +f.start.value, week_length_days: +f.len.value, variance_to_commission: f.variance.value,
+      variance_alert_cents: a ?? 2000, inventory_enabled: f.inv.checked, leaderboard_enabled: f.lb.checked } }); await loadBase(); toast('Settings saved', 'good'); } catch (err) { fail(err); } };
+  $('#formCfg').onsubmit = async (e) => { e.preventDefault(); const f = e.target;
+    const map = [...document.querySelectorAll('.map-row')].map((r) => ({ entry: r.querySelector('[name=entry]').value.trim(), label: r.querySelector('[name=label]').value.trim(),
+      source: r.querySelector('[name=source]').value === 'const' ? `const:${r.querySelector('[name=const]').value}` : r.querySelector('[name=source]').value,
+      required: r.querySelector('[name=req]').checked })).filter((m) => m.entry);
+    try { await rpc('admin_save_form_config', { p_name: f.name.value, p_form_url: f.url.value.trim(), p_field_map: map, p_is_test: f.test.checked, p_id: form?.id || null }); toast('Saved. Test it with a shift, then mark it verified.', 'good'); renderAdmin(); } catch (err) { fail(err); } };
+}
+
+function mapRow(m) {
+  const isConst = (m.source || '').startsWith('const:');
+  return `<div class="map-row row-3"><input name="entry" placeholder="entry.123456" value="${esc(m.entry)}"><input name="label" placeholder="Question" value="${esc(m.label)}">
+    <select name="source">${FORM_SOURCES.map((s) => `<option ${s === m.source ? 'selected' : ''}>${s}</option>`).join('')}<option value="const" ${isConst ? 'selected' : ''}>fixed text…</option></select>
+    <input name="const" placeholder="Fixed answer" value="${esc(isConst ? m.source.slice(6) : '')}"><label class="check small"><input type="checkbox" name="req" ${m.required ? 'checked' : ''}> required</label></div>`;
+}
+
+// ---------------------------------------------------------------- actions (one delegated handler)
+view.addEventListener('click', async (e) => {
+  const el = e.target.closest('[data-action]');
+  if (!el) return;
+  const a = el.dataset.action; const id = el.dataset.id;
+  try {
+    switch (a) {
+      case 'add': S.cart[id] = (S.cart[id] || 0) + 1; renderSell(); break;
+      case 'dec': S.cart[id] = Math.max(0, (S.cart[id] || 0) - 1); renderSell(); break;
+      case 'qty': { const v = await ask('How many?', { ok: 'Set', input: 'Quantity' }); if (v === null) break; const n = parseInt(v, 10);
+        if (!(n >= 0 && n <= 1000)) { toast('Enter a whole number up to 1000', 'bad'); break; } S.cart[id] = n; renderSell(); break; }
+      case 'mode': S.mode = el.dataset.mode; renderSell(); break;
+      case 'pay': S.pay = el.dataset.pay; renderSell(); break;
+      case 'record': await recordSale(el); break;
+      case 'void': { const why = await ask('Undo this sale? Say why.', { ok: 'Undo sale', danger: true, input: 'e.g. tapped twice' }); if (!why) break;
+        await rpc('void_sale', { p_sale: id, p_reason: why }); await loadShift(); renderSell(); toast('Sale undone'); break; }
+      case 'confirm-receipt': { e.preventDefault(); const f = el.closest('form'); const amt = parseMoney(f.amount.value);
+        if (!amt) { toast('Type the amount shown on the receipt', 'bad'); break; }
+        const res = await rpc('confirm_receipt', { p_receipt: f.dataset.receipt, p_kind: f.kind.value, p_amount_cents: amt, p_is_refund: f.refund.checked, p_provider: f.provider.value || null, p_txn_ref: f.ref.value || null });
+        if (res.duplicate) { toast(res.message, 'bad'); break; }
+        await loadShift(); renderReceipts(); toast('Receipt confirmed', 'good'); break; }
+      case 'reject-receipt': { const why = await ask('Not a receipt? Say what it is.', { ok: 'Remove', input: 'e.g. blurry duplicate' }); if (!why) break;
+        await rpc('reject_receipt', { p_receipt: id, p_reason: why }); renderReceipts(); break; }
+      case 'view-receipt': window.open(await signedUrl('receipts', el.dataset.path, 120), '_blank', 'noopener'); break;
+      case 'void-payment': { const why = await ask('Remove this payment?', { ok: 'Remove', danger: true, input: 'Reason' }); if (!why) break;
+        await rpc('void_payment', { p_payment: id, p_reason: why }); await loadShift(); renderReceipts(); break; }
+      case 'void-cash': { const why = await ask('Remove this cash entry?', { ok: 'Remove', danger: true, input: 'Reason' }); if (!why) break;
+        await rpc('void_cash_movement', { p_id: id, p_reason: why }); await loadShift(); renderClose(); break; }
+      case 'close-shift': {
+        if (outboxItems().length) { toast('Some sales have not synced yet. Wait for signal before closing.', 'bad'); break; }
+        const r = S.recon; const v = r?.variance_cents;
+        const msg = r?.cash_sales_cents === null ? 'Enter your cash count first.' : `Close the shift? ${v === 0 ? 'It balances.' : v > 0 ? `You are over by ${money(v)}.` : `You are short by ${money(-v)}.`} After closing, changes need a manager.`;
+        if (r?.cash_sales_cents === null) { toast(msg, 'bad'); break; }
+        if (!(await ask(msg, { ok: 'Close shift' }))) break;
+        await rpc('close_shift', { p_shift: S.shift.id, p_notes: $('#shiftNotes')?.value || null });
+        await loadShift(); renderClose(); toast('Shift closed', 'good'); break; }
+      case 'open-form': { const res = await rpc('prepare_submission', { p_shift: S.shift.id });
+        if (res.status !== 'ready') { toast(res.message, 'bad'); break; }
+        if (res.missing?.length) toast(`Fill these in on the form: ${res.missing.join(', ')}`, 'warn');
+        if (res.is_test) toast('This is the TEST form', 'warn');
+        window.open(res.url, '_blank', 'noopener'); renderClose(); break; }
+      case 'confirm-form': if (!(await ask('Did Google show "Your response has been recorded"? Only confirm if it did.', { ok: 'Yes, it did' }))) break;
+        await rpc('confirm_submission', { p_shift: S.shift.id }); renderClose(); toast('Paperwork marked as submitted', 'good'); break;
+      case 'retry-form': await rpc('retry_submission', { p_shift: S.shift.id }); renderClose(); break;
+      case 'day-off': if (!(await ask(`Mark ${longDate(todayKey())} as a day off?`))) break; await rpc('mark_day_off', { p_business_date: todayKey() }); await loadShift(); renderHome(); break;
+      case 'mark-off': if (!(await ask(`Mark ${longDate(el.dataset.date)} as a day off?`))) break; await rpc('mark_day_off', { p_business_date: el.dataset.date }); renderHistory(); break;
+      case 'shift-detail': await shiftDetail(id); break;
+      case 'read-notif': await supabase.from('notifications').update({ read_at: new Date().toISOString() }).eq('id', id); await loadNotifications(); renderHome(); break;
+      case 'build-invoice': await rpc('generate_invoice', { p_period_end: el.dataset.end }); renderInvoices(el.dataset.end); break;
+      case 'issue-invoice': { const [inv] = await select('invoices', (q) => q.eq('id', id)); const warns = (inv.flags || []).filter((f) => f.level === 'warn');
+        if (!(await ask(`Issue this invoice for ${money(inv.total_cents)}?${warns.length ? `\n\nWarnings:\n${warns.map((w) => `• ${w.message}`).join('\n')}` : ''}\n\nIt gets the next invoice number and can then only be corrected by a new revision.`, { ok: 'Issue' }))) break;
+        const res = await rpc('issue_invoice', { p_invoice: id, p_acknowledge_warnings: true }); toast(`Invoice #${res.number} issued`, 'good'); renderInvoices(inv.period_end); break; }
+      case 'pdf-invoice': await downloadInvoice(id); break;
+      case 'paid-invoice': await rpc('set_invoice_status', { p_invoice: id, p_status: 'paid' }); renderInvoices(); break;
+      case 'revise-invoice': { const why = await ask('Correct this invoice? It will be voided and a new revision drafted.', { ok: 'Correct', input: 'What is wrong' }); if (!why) break;
+        await rpc('revise_invoice', { p_invoice: id, p_reason: why }); renderInvoices(); break; }
+      case 'pick-week': renderInvoices(el.dataset.end); break;
+      case 'team-range': { const t = JSON.parse(view.dataset.team || '{}'); renderTeam(el.dataset.range, t.employee || '', t.station || ''); break; }
+      case 'corr': await rpc('resolve_correction', { p_request: id, p_approve: !!el.dataset.ok, p_note: null }); renderTeam(); break;
+      case 'assign': await rpc('set_station_assignment', { p_employee: el.dataset.emp, p_station: el.dataset.st, p_assigned: el.checked }); break;
+      case 'add-map-row': $('#mapRows').insertAdjacentHTML('beforeend', mapRow({ entry: '', label: '', source: 'business_date' })); break;
+      case 'verify-form': if (!(await ask('Only mark verified after a test shift produced the correct answers in the form\'s responses. Continue?'))) break;
+        await rpc('admin_verify_form_config', { p_id: id }); renderAdmin(); toast('Form verified and switched on', 'good'); break;
+      case 'sign-out': await supabase.auth.signOut(); break;
+      default: break;
+    }
+  } catch (err) { fail(err); }
+});
+$('#sheet').addEventListener('click', async (e) => {
+  const el = e.target.closest('[data-action="reopen"]');
+  if (e.target === $('#sheet')) $('#sheet').close();
+  if (!el) return;
+  const why = await ask('Reopen this shift so it can be corrected?', { ok: 'Reopen', input: 'Reason' });
+  if (!why) return;
+  try { await rpc('reopen_shift', { p_shift: el.dataset.id, p_reason: why }); $('#sheet').close(); toast('Reopened'); await loadShift(); route(); } catch (err) { fail(err); }
+});
+
+// ---------------------------------------------------------------- router & boot
+const ROUTES = { home: renderHome, sell: renderSell, receipts: renderReceipts, close: renderClose, history: renderHistory, invoices: renderInvoices, team: renderTeam, settings: renderSettings, admin: renderAdmin };
+
+async function route() {
+  const name = (location.hash.slice(1) || 'home').split('?')[0];
+  if (name === 'set-password') return renderSetPassword();
+  if (!S.user) return renderAuth();
+  if (!S.me) {
+    view.innerHTML = `<section class="auth"><h1>Account not set up</h1><p class="muted">You're signed in as ${esc(S.user.email)}, but no administrator has invited this email yet. Ask your manager to add you, then sign in again.</p><button class="btn" data-action="sign-out">Sign out</button></section>`;
+    return;
+  }
+  document.body.classList.remove('signed-out');
+  setNav(name);
+  const fn = ROUTES[name] || renderHome;
+  try { await fn(); } catch (e) { view.innerHTML = `<section class="card"><h2>Something went wrong</h2><p class="flag bad">${esc(e.message)}</p><button class="btn" onclick="location.reload()">Reload</button></section>`; }
+  view.focus({ preventScroll: true });
+}
+window.addEventListener('hashchange', route);
+
+async function boot(session) {
+  S.user = session?.user || null;
+  if (S.user) {
+    try { await loadBase(); if (S.me) await Promise.all([loadShift(), loadNotifications()]); } catch (e) { fail(e); }
+  } else { S.me = null; }
+  renderSyncState();
+  route();
+  if (S.me && outboxItems().length) syncNow();
+}
+
+supabase.auth.onAuthStateChange((event, session) => {
+  if (event === 'PASSWORD_RECOVERY') { location.hash = '#set-password'; return; }
+  if (['SIGNED_IN', 'SIGNED_OUT', 'INITIAL_SESSION'].includes(event)) {
+    if ((session?.user?.id || null) !== (S.user?.id || null) || event === 'INITIAL_SESSION') boot(session);
+  }
+});
+
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});

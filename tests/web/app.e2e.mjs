@@ -1,0 +1,152 @@
+// Browser tests for the employee app (web/), at phone size, against the stand-in
+// Supabase client in mock-supabase.js. Run: node scripts/build-web.mjs && node tests/web/app.e2e.mjs
+import { createRequire } from 'node:module';
+import { readFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { extname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import assert from 'node:assert/strict';
+
+const { chromium } = createRequire(import.meta.url)('playwright');
+const ROOT = fileURLToPath(new URL('../../dist/web/', import.meta.url));
+const MOCK = readFileSync(fileURLToPath(new URL('./mock-supabase.js', import.meta.url)));
+const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.webmanifest': 'application/manifest+json', '.svg': 'image/svg+xml', '.png': 'image/png' };
+const server = createServer((req, res) => {
+  const p = new URL(req.url, 'http://x').pathname;
+  try { const body = readFileSync(join(ROOT, p === '/' ? 'index.html' : p)); res.writeHead(200, { 'content-type': TYPES[extname(p)] || 'text/html' }).end(body); }
+  catch { res.writeHead(404).end(); }
+}).listen(0);
+await new Promise((r) => server.on('listening', r));
+
+const browser = await chromium.launch();
+const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, timezoneId: 'Australia/Sydney', serviceWorkers: 'block' });
+const page = await ctx.newPage();
+page.setDefaultTimeout(5000);
+await page.route('https://cdn.jsdelivr.net/npm/@supabase/**', (r) => r.fulfill({ body: MOCK, contentType: 'text/javascript' }));
+await page.route('https://cdn.jsdelivr.net/npm/tesseract.js**', (r) => r.fulfill({ body: '', contentType: 'text/javascript' }));
+const errors = [];
+page.on('pageerror', (e) => errors.push(e.message));
+page.on('dialog', (d) => { errors.push(`native dialog: ${d.message()}`); d.dismiss(); });
+const results = [];
+const step = async (name, fn) => { try { await fn(); results.push(`PASS  ${name}`); } catch (e) { results.push(`FAIL  ${name}  ${e.message.split('\n')[0]}`); } };
+const calls = (fn) => page.evaluate((f) => window.__mock.calls.filter((c) => c.fn === f), fn);
+const text = (sel) => page.locator(sel).first().textContent();
+const noHScroll = async () => { const { sw, cw } = await page.evaluate(() => ({ sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth })); assert.ok(sw <= cw, `horizontal scroll ${sw}>${cw}`); };
+
+await page.goto(`http://localhost:${server.address().port}/`);
+
+await step('signed-in employee sees Home with a start-shift form', async () => {
+  await page.getByRole('heading', { name: "Start today's shift" }).waitFor();
+  await noHScroll();
+});
+await step('start shift with station and float', async () => {
+  await page.fill('input[name=float]', '50');
+  await page.getByRole('button', { name: 'Start shift' }).click();
+  await page.getByRole('button', { name: /Record sale/ }).waitFor();
+  const [c] = await calls('start_shift');
+  assert.equal(c.args.p_opening_float_cents, 5000);
+  assert.equal(c.args.p_station, 'st-1');
+});
+await step('a cash sale takes three taps and sends exact cents', async () => {
+  await page.locator('.tile-main').first().click(); // WakaWax +1
+  await page.locator('.tile-main').first().click(); // +1 = 2
+  await page.getByRole('button', { name: /Record sale \$50\.00/ }).click();
+  await page.locator('#toast').getByText('Sale saved').waitFor();
+  const [c] = await calls('record_sale');
+  assert.deepEqual(c.args.p_lines, [{ product_id: 'p-ww', qty: 2 }]);
+  assert.equal(c.args.p_cash_cents, 5000);
+  assert.equal(c.args.p_card_cents, 0);
+  assert.match(c.args.p_client_id, /^[0-9a-f-]{36}$/);
+});
+await step('split payment sends card and cash parts that add to the total', async () => {
+  await page.locator('.tile').nth(0).locator('[data-action=add]').last().click();
+  await page.locator('.tile').nth(1).locator('[data-action=add]').last().click();
+  await page.getByRole('radio', { name: 'Split' }).click();
+  await page.fill('#splitCard', '20');
+  await page.getByText('Cash part: $15.00').waitFor();
+  await page.getByRole('button', { name: /Record sale \$35\.00/ }).click();
+  await page.locator('#toast').getByText('Sale saved').waitFor();
+  const c = (await calls('record_sale')).at(-1);
+  assert.equal(c.args.p_card_cents, 2000);
+  assert.equal(c.args.p_cash_cents, 1500);
+});
+await step('custom quantity for a bulk sale', async () => {
+  await page.locator('.tile').nth(0).locator('.qty').click();
+  await page.fill('#askInput', '12');
+  await page.click('#askOk');
+  await page.getByRole('button', { name: /Record sale \$300\.00/ }).waitFor();
+  await page.getByRole('radio', { name: 'Card' }).click();
+  await page.getByRole('button', { name: /Record sale \$300\.00/ }).click();
+  await page.locator('#toast').getByText('Sale saved').waitFor();
+});
+await step('undo asks for a reason and voids the sale', async () => {
+  await page.locator('[data-action=void]').first().click();
+  await page.fill('#askInput', 'tapped twice');
+  await page.click('#askOk');
+  await page.getByText('undone: tapped twice').waitFor();
+  const [c] = await calls('void_sale');
+  assert.equal(c.args.p_reason, 'tapped twice');
+});
+await step('offline sale is kept on the phone and replayed once when back online', async () => {
+  await page.evaluate(() => { window.__mock.offline = true; });
+  await ctx.setOffline(true);
+  await page.locator('.tile-main').nth(1).click();
+  await page.getByRole('radio', { name: 'Cash' }).click();
+  await page.getByRole('button', { name: /Record sale \$10\.00/ }).click();
+  await page.getByText('Not synced').waitFor();
+  assert.match(await text('#sync'), /Offline · 1 waiting/);
+  const before = (await calls('record_sale')).length;
+  await page.evaluate(() => { window.__mock.offline = false; });
+  await ctx.setOffline(false);
+  await page.waitForFunction(() => /Synced/.test(document.querySelector('#sync').textContent), null, { timeout: 8000 });
+  const after = await calls('record_sale');
+  assert.equal(after.length, before + 1, 'replayed exactly once');
+  assert.equal(after.at(-1).args.p_lines[0].product_id, 'p-mf');
+});
+await step('close shift requires a cash count, then shows reconciliation and paperwork', async () => {
+  await page.goto(page.url().replace(/#.*$/, '#close'));
+  await page.getByRole('heading', { name: 'Close your shift' }).waitFor();
+  await page.click('[data-action=close-shift]');
+  await page.locator('#toast').getByText(/cash count/i).waitFor();
+  await page.fill('input[name=count]', '75');
+  await page.getByRole('button', { name: 'Save cash count' }).click();
+  await page.locator('#toast').getByText('Cash count saved').waitFor();
+  await page.click('[data-action=close-shift]');
+  await page.locator('#askText').getByText(/Close the shift\?/).waitFor();
+  await page.click('#askOk');
+  await page.getByRole('heading', { name: 'Daily paperwork' }).waitFor();
+  assert.match(await text('.card .chip'), /Closed/);
+  await noHScroll();
+});
+await step('history lists days with no record and offers day off', async () => {
+  await page.click('a[data-route=history]');
+  await page.getByRole('heading', { name: 'Days with no record' }).waitFor();
+  await page.locator('[data-action=mark-off]').first().click();
+  await page.click('#askOk');
+  await page.waitForFunction(() => window.__mock.calls.some((c) => c.fn === 'mark_day_off'));
+});
+await step('invoices page builds a draft and shows the incentive requirement', async () => {
+  await page.click('a[data-route=invoices]');
+  await page.getByRole('button', { name: 'Build draft' }).click();
+  await page.getByText(/Enter this week's incentive/).first().waitFor();
+});
+await step('admin can open the admin screen; tap targets are large enough', async () => {
+  await page.goto(page.url().replace(/#.*$/, '#admin'));
+  await page.getByRole('heading', { name: 'Google Form paperwork' }).waitFor();
+  const small = await page.evaluate(() => [...document.querySelectorAll('.tabbar a, .btn:not(.btn-sm)')].filter((e) => e.offsetParent && e.getBoundingClientRect().height < 44).length);
+  assert.equal(small, 0);
+  await noHScroll();
+});
+
+if (process.env.SHOTS) {
+  await page.goto(page.url().replace(/#.*$/, '#sell'));
+  await page.waitForTimeout(300);
+  await page.screenshot({ path: `${process.env.SHOTS}/sell.png` });
+}
+await browser.close();
+server.close();
+console.log(results.join('\n'));
+if (errors.length) console.log('JS errors:\n' + errors.join('\n'));
+const failed = results.filter((r) => r.startsWith('FAIL')).length;
+console.log(`\n${results.length - failed}/${results.length} passed, ${errors.length} JS error(s)`);
+process.exit(failed || errors.length ? 1 : 0);
