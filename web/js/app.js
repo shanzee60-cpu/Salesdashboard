@@ -263,6 +263,48 @@ function stationOptions(list, selected = '') {
   if (groups.size < 2) return list.map(opt).join('');
   return [...groups].sort(([a], [b]) => a.localeCompare(b)).map(([r, ss]) => `<optgroup label="${esc(r)}">${ss.map(opt).join('')}</optgroup>`).join('');
 }
+// ---- nearest station from the phone's location (used only on this device, never stored)
+const toRad = (d) => (d * Math.PI) / 180;
+function distanceKm(a, b) {
+  const h = Math.sin(toRad(b.lat - a.lat) / 2) ** 2 + Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * Math.sin(toRad(b.lng - a.lng) / 2) ** 2;
+  return 12742 * Math.asin(Math.sqrt(h));
+}
+const kmLabel = (km) => (km < 1 ? `${Math.round(km * 1000)} m` : km < 10 ? `${km.toFixed(1)} km` : `${Math.round(km)} km`);
+function getPosition() {
+  if (S.pos && Date.now() - S.pos.at < 5 * 60 * 1000) return Promise.resolve(S.pos);
+  return new Promise((resolve, reject) => {
+    if (!navigator.geolocation) return reject(new Error('unsupported'));
+    navigator.geolocation.getCurrentPosition((p) => { S.pos = { lat: p.coords.latitude, lng: p.coords.longitude, at: Date.now() }; resolve(S.pos); },
+      reject, { enableHighAccuracy: true, timeout: 10000, maximumAge: 60000 });
+  });
+}
+/** Put the closest stations at the top of the picker and select the nearest one. */
+async function locateStations(form) {
+  const note = $('#geoNote'); const sel = form.station;
+  const withCoords = S.myStations.filter((s) => s.lat != null && s.lng != null);
+  if (!withCoords.length || !note) return;
+  note.innerHTML = '<span class="geo-dot"></span>Finding the nearest station…';
+  try {
+    const here = await getPosition();
+    if (!document.body.contains(sel)) return; // screen changed meanwhile
+    const near = withCoords.map((s) => ({ s, km: distanceKm(here, s) })).sort((a, b) => a.km - b.km);
+    const top = near.slice(0, 5);
+    const nearIds = new Set(top.map((x) => x.s.id));
+    sel.innerHTML = `<optgroup label="Nearby">${top.map((x, i) => `<option value="${x.s.id}" ${i === 0 ? 'selected' : ''}>${esc(x.s.name)} · ${kmLabel(x.km)}</option>`).join('')}</optgroup>
+      ${stationOptions(S.myStations.filter((s) => !nearIds.has(s.id)))}`;
+    const n = top[0];
+    note.innerHTML = n.km <= 2
+      ? `<span class="geo-dot on"></span>You're at <strong>${esc(n.s.name)}</strong> (${kmLabel(n.km)})`
+      : `<span class="geo-dot on"></span>Nearest: <strong>${esc(n.s.name)}</strong>, ${kmLabel(n.km)} away. Change it if you're elsewhere.`;
+    sel.classList.add('flash');
+  } catch (e) {
+    if (!document.body.contains(note)) return;
+    note.innerHTML = e?.code === 1
+      ? 'Location is off for this app, so your last station is selected. <button type="button" class="link inline" data-action="geo-retry">Try again</button>'
+      : 'Couldn\'t get your location. <button type="button" class="link inline" data-action="geo-retry">Try again</button>';
+  }
+}
+
 function kpi(label, value, sub = '') { return `<div class="kpi"><span class="kpi-label">${label}</span><strong class="kpi-value">${value}</strong>${sub ? `<span class="kpi-sub">${sub}</span>` : ''}</div>`; }
 
 async function renderHome() {
@@ -277,6 +319,7 @@ async function renderHome() {
         <label class="field">Petrol station<select name="station" required>
           ${S.myStations.length ? stationOptions(S.myStations, lastStation()) : '<option value="">No stations set up yet</option>'}
         </select></label>
+        <p id="geoNote" class="geo-note" aria-live="polite"></p>
         <label class="field">Cash float at start<input name="float" inputmode="decimal" placeholder="0.00" autocomplete="off"></label>
         <button class="btn btn-primary btn-lg">Start shift</button>
       </form>
@@ -306,6 +349,7 @@ async function renderHome() {
       <div class="kpis">${kpi('Commission', money(week.totals.commission_cents), 'before incentive')}${kpi('Sales', money(week.totals.expected_cents))}
       ${S.products.map((p) => kpi(esc(p.name), week.units?.[p.code] ?? 0)).join('')}${kpi('Over / short', signedMoney(week.totals.variance_cents))}</div></section>` : ''}`;
   const f = $('#startForm');
+  if (f) locateStations(f);
   if (f) f.onsubmit = async (e) => {
     e.preventDefault();
     const btn = f.querySelector('button');
@@ -971,6 +1015,7 @@ view.addEventListener('click', async (e) => {
         await rpc('revise_invoice', { p_invoice: id, p_reason: why }); renderInvoices(); break; }
       case 'pick-week': await renderInvoices(el.dataset.end); window.scrollTo({ top: 0, behavior: 'smooth' }); break;
       case 'invoice-sheet': await invoiceSheet(id); break;
+      case 'geo-retry': S.pos = null; await locateStations($('#startForm')); break;
       case 'team-range': { const t = JSON.parse(view.dataset.team || '{}'); renderTeam(el.dataset.range, t.employee || '', t.station || ''); break; }
       case 'corr': await rpc('resolve_correction', { p_request: id, p_approve: !!el.dataset.ok, p_note: null }); renderTeam(); break;
       case 'assign': await rpc('set_station_assignment', { p_employee: el.dataset.emp, p_station: el.dataset.st, p_assigned: el.checked }); break;

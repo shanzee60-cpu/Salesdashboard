@@ -253,3 +253,12 @@ main.enter > * { animation: rise .5s var(--ease) both; animation-delay: calc(var
   *, *::before, *::after { animation: none !important; transition: none !important; }
   .reveal { opacity: 1; transform: none; }
 }
+
+/* ---- nearest-station note */
+.geo-note { margin: -4px 0 0; font-size: .82rem; color: rgba(255,255,255,.9); min-height: 1.2em; }
+.geo-note:empty { display: none; }
+.geo-dot { display: inline-block; vertical-align: middle; margin: -2px 8px 0 2px; width: 8px; height: 8px; border-radius: 50%; background: rgba(255,255,255,.6); flex-shrink: 0; animation: pulse 1.2s ease-in-out infinite; }
+.geo-dot.on { background: #b8f5d4; box-shadow: 0 0 0 4px rgba(184,245,212,.25); animation: none; }
+.link.inline { padding: 0; color: inherit; text-decoration: underline; font-size: inherit; }
+select.flash { animation: flash .9s var(--ease); }
+@keyframes flash { 0% { box-shadow: 0 0 0 0 rgba(184,245,212,.9); } 100% { box-shadow: 0 0 0 10px rgba(184,245,212,0); } }

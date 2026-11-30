@@ -12,7 +12,7 @@ T.db = T.db || {
   organizations: [{ id: ORG, name: 'Test', week_start_dow: 1, week_length_days: 7, variance_to_commission: 'all', variance_alert_cents: 2000, inventory_enabled: false, leaderboard_enabled: false }],
   products: [{ id: WW, org_id: ORG, code: 'WW', name: 'WakaWax', sort_order: 1, active: true }, { id: MF, org_id: ORG, code: 'MF', name: 'Microfibre', sort_order: 2, active: true }],
   product_prices: [{ product_id: WW, station_id: null, price_cents: 2500, effective_from: '2026-01-01', created_at: '2026-01-01' }, { product_id: MF, station_id: null, price_cents: 1000, effective_from: '2026-01-01', created_at: '2026-01-01' }],
-  commission_rules: [], stations: [{ id: ST, org_id: ORG, name: 'Shell Schofields', active: true }], employee_stations: [],
+  commission_rules: [], stations: [{ id: ST, org_id: ORG, name: 'Shell Schofields', region: 'NSW', lat: -33.6965, lng: 150.8708, active: true }, { id: 'st-far', org_id: ORG, name: 'Pearl Energy Mackay', region: 'QLD', lat: -21.1478, lng: 149.1897, active: true }], employee_stations: [],
   shifts: [], sales: [], sale_lines: [], notifications: [], receipts: [], payments: [], cash_movements: [], submission_jobs: [],
   reconciliation_snapshots: [], invoices: [], invoice_lines: [], invoice_profiles: [], weekly_adjustments: [], correction_requests: [], form_configs: [], audit_log: [],
 };

@@ -22,7 +22,8 @@ const server = createServer((req, res) => {
 await new Promise((r) => server.on('listening', r));
 
 const browser = await chromium.launch();
-const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, timezoneId: 'Australia/Sydney', serviceWorkers: 'block' });
+const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, timezoneId: 'Australia/Sydney', serviceWorkers: 'block',
+  geolocation: { latitude: -33.6970, longitude: 150.8712 }, permissions: ['geolocation'] });
 const page = await ctx.newPage();
 page.setDefaultTimeout(5000);
 await page.route('https://cdn.jsdelivr.net/npm/@supabase/**', (r) => r.fulfill({ body: MOCK, contentType: 'text/javascript' }));
@@ -42,6 +43,11 @@ await page.goto(`http://localhost:${server.address().port}/`);
 await step('signed-in employee sees Home with a start-shift form', async () => {
   await page.getByRole('heading', { name: "Start today's shift" }).waitFor();
   await noHScroll();
+});
+await step('location picks the nearest station and lists nearby ones first', async () => {
+  await page.locator('#geoNote').getByText(/You're at Shell Schofields/).waitFor();
+  assert.equal(await page.locator('select[name=station]').inputValue(), 'st-1');
+  assert.match(await page.locator('select[name=station] optgroup').first().getAttribute('label'), /Nearby/);
 });
 await step('start shift with station and float', async () => {
   await page.fill('input[name=float]', '50');
