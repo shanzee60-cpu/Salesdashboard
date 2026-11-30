@@ -304,3 +304,4 @@ select.flash { animation: flash .9s var(--ease); }
 .more summary { cursor: pointer; font-weight: 650; color: var(--muted); min-height: 40px; display: flex; align-items: center; }
 .more[open] { display: grid; gap: 12px; }
 .danger-text { color: var(--down); }
+.map-list .sale { padding-inline: 10px; }

@@ -27,6 +27,10 @@ const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, ha
 const page = await ctx.newPage();
 page.setDefaultTimeout(5000);
 await page.route('https://cdn.jsdelivr.net/npm/@supabase/**', (r) => r.fulfill({ body: MOCK, contentType: 'text/javascript' }));
+// OpenStreetMap (Photon) stand-in: one servo that isn't saved yet, in Riverstone.
+await page.route('https://photon.komoot.io/**', (r) => r.fulfill({ contentType: 'application/json', body: JSON.stringify({ features: [
+  { geometry: { coordinates: [150.8634736, -33.6780831] }, properties: { name: '7-Eleven', district: 'Riverstone', city: 'Sydney', state: 'New South Wales', street: 'Garfield Road East', osm_key: 'amenity', osm_value: 'fuel' } },
+  { geometry: { coordinates: [150.8667611, -33.6762058] }, properties: { name: 'Riverstone Petroleum', district: 'Riverstone', state: 'New South Wales', street: 'Piccadilly Street' } }] }) }));
 await page.route('https://cdn.jsdelivr.net/npm/tesseract.js**', (r) => r.fulfill({ body: '', contentType: 'text/javascript' }));
 const errors = [];
 page.on('pageerror', (e) => errors.push(e.message));
@@ -69,12 +73,14 @@ await step('add a servo of another brand where you are; it is then selected', as
 await step('start shift with station and float', async () => {
   await page.fill('input[name=float]', '50');
   await page.getByRole('button', { name: 'Start shift' }).click();
-  await page.getByRole('button', { name: /Record sale/ }).waitFor();
+  await page.getByRole('link', { name: 'End of day' }).waitFor();
   const [c] = await calls('start_shift');
   assert.equal(c.args.p_opening_float_cents, 5000);
   assert.equal(c.args.p_station, 'st-1');
 });
 await step('a cash sale takes three taps and sends exact cents', async () => {
+  await page.click('a[data-route=sell]');
+  await page.getByRole('button', { name: /Record sale/ }).waitFor();
   await page.locator('.tile-main').first().click(); // WakaWax +1
   await page.locator('.tile-main').first().click(); // +1 = 2
   await page.getByRole('button', { name: /Record sale \$50\.00/ }).click();
@@ -238,6 +244,22 @@ await step('delete a shift, start again, and close with day totals using the cou
   assert.deepEqual(c.args.p_units, { WW: 3, MF: 2 });
   const sh = await page.evaluate(() => window.__mock.db.shifts.filter((x) => x.status !== 'cancelled').at(-1));
   assert.equal(c.args.p_station, sh.station_id, 'closes at the station the shift is at');
+});
+
+await step('at a servo that is not saved yet, the map finds it, selects it and saves it on start', async () => {
+  await ctx.setGeolocation({ latitude: -33.67812, longitude: 150.86350 });
+  await page.goto(page.url().replace(/#.*$/, '#home')); await page.reload();
+  await page.locator('#geoNote').getByText(/You're at 7-Eleven Riverstone/).waitFor();
+  assert.equal(await page.locator('select[name=station]').inputValue(), 'map:0');
+  await page.getByRole('button', { name: 'Start shift' }).click();
+  await page.getByRole('link', { name: 'End of day' }).waitFor();
+  const [add] = await calls('add_station');
+  assert.equal(add.args.p_name, '7-Eleven Riverstone');
+  assert.equal(add.args.p_region, 'NSW');
+  assert.ok(Math.abs(add.args.p_lat - -33.6780831) < 1e-6, "uses the servo's own position");
+  const [st] = await calls('start_shift');
+  const saved = await page.evaluate(() => window.__mock.db.stations.find((x) => x.name === '7-Eleven Riverstone').id);
+  assert.equal(st.args.p_station, saved);
 });
 
 if (process.env.SHOTS) {

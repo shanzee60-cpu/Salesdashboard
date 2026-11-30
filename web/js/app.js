@@ -279,24 +279,63 @@ function getPosition() {
       reject, { enableHighAccuracy: true, timeout: 10000, maximumAge: 60000 });
   });
 }
-/** Put the closest stations at the top of the picker and select the nearest one. */
+// ---- servos on the map (OpenStreetMap via Photon): finds any brand near you, even ones not saved yet.
+// Sends the phone's position to photon.komoot.io (the owner agreed to this).
+const STATE_CODES = { 'New South Wales': 'NSW', Queensland: 'QLD', Victoria: 'VIC', 'South Australia': 'SA', 'Australian Capital Territory': 'ACT',
+  'Western Australia': 'WA', Tasmania: 'TAS', 'Northern Territory': 'NT' };
+async function nearbyServos(here) {
+  const key = `${here.lat.toFixed(3)},${here.lng.toFixed(3)}`;
+  if (S.osm?.key === key) return S.osm.list;
+  const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), 6000);
+  try {
+    const res = await fetch(`https://photon.komoot.io/reverse?lat=${here.lat}&lon=${here.lng}&radius=3&osm_tag=amenity:fuel&limit=15`, { signal: ctl.signal });
+    if (!res.ok) return [];
+    const data = await res.json();
+    const seen = new Map();
+    const list = (data.features || []).map((f) => {
+      const p = f.properties || {}; const [lng, lat] = f.geometry.coordinates;
+      const brand = (p.name || 'Servo').trim(); const suburb = p.district || p.locality || p.city || '';
+      let name = suburb && !brand.toLowerCase().includes(suburb.toLowerCase()) ? `${brand} ${suburb}` : brand;
+      if (seen.has(name.toLowerCase()) && p.street) name = `${name} (${p.street})`;
+      seen.set(name.toLowerCase(), true);
+      return { name, lat, lng, region: STATE_CODES[p.state] || null, address: [p.housenumber, p.street, suburb].filter(Boolean).join(' ') || null, km: distanceKm(here, { lat, lng }) };
+    }).sort((x, y) => x.km - y.km);
+    S.osm = { key, list };
+    return list;
+  } catch { return []; } finally { clearTimeout(t); }
+}
+/** Map servos that aren't already saved (nothing saved within 150 m of them). */
+const unsaved = (list) => list.filter((o) => !S.stations.some((s) => s.lat != null && distanceKm(o, s) < 0.15));
+/** Save a map servo as a station (idempotent by name) and return its id. */
+async function saveMapServo(o) {
+  const id = await rpc('add_station', { p_name: o.name, p_region: o.region, p_address: o.address, p_lat: o.lat, p_lng: o.lng });
+  await loadBase();
+  return id;
+}
+
+/** Put the closest servos at the top of the picker and select the one you're at: saved ones first, otherwise one from the map. */
 async function locateStations(form) {
   const note = $('#geoNote'); const sel = form.station;
-  const withCoords = S.myStations.filter((s) => s.lat != null && s.lng != null);
-  if (!withCoords.length || !note) return;
-  note.innerHTML = '<span class="geo-dot"></span>Finding the nearest station…';
+  if (!note) return;
+  note.innerHTML = '<span class="geo-dot"></span>Finding the servo you\'re at…';
   try {
     const here = await getPosition();
     if (!document.body.contains(sel)) return; // screen changed meanwhile
-    const near = withCoords.map((s) => ({ s, km: distanceKm(here, s) })).sort((a, b) => a.km - b.km);
-    const top = near.slice(0, 5);
-    const nearIds = new Set(top.map((x) => x.s.id));
-    sel.innerHTML = `<optgroup label="Nearby">${top.map((x, i) => `<option value="${x.s.id}" ${i === 0 ? 'selected' : ''}>${esc(x.s.name)} · ${kmLabel(x.km)}</option>`).join('')}</optgroup>
+    const near = S.myStations.filter((s) => s.lat != null).map((s) => ({ s, km: distanceKm(here, s) })).sort((a, b) => a.km - b.km);
+    let fresh = [];
+    if (!near.length || near[0].km > 0.25) fresh = unsaved(await nearbyServos(here)).filter((o) => o.km <= 3).slice(0, 5);
+    if (!document.body.contains(sel)) return;
+    const pickMap = fresh.length && fresh[0].km <= 0.3 && (!near.length || fresh[0].km < near[0].km);
+    const top = near.slice(0, 5); const nearIds = new Set(top.map((x) => x.s.id));
+    S.osmChoices = fresh;
+    sel.innerHTML = `<optgroup label="Nearby">${top.map((x, i) => `<option value="${x.s.id}" ${i === 0 && !pickMap ? 'selected' : ''}>${esc(x.s.name)} · ${kmLabel(x.km)}</option>`).join('')}</optgroup>
+      ${fresh.length ? `<optgroup label="On the map (saved when you start)">${fresh.map((o, i) => `<option value="map:${i}" ${i === 0 && pickMap ? 'selected' : ''}>${esc(o.name)} · ${kmLabel(o.km)}</option>`).join('')}</optgroup>` : ''}
       ${stationOptions(S.myStations.filter((s) => !nearIds.has(s.id)))}`;
     const n = top[0];
-    note.innerHTML = n.km <= 2
-      ? `<span class="geo-dot on"></span>You're at <strong>${esc(n.s.name)}</strong> (${kmLabel(n.km)})`
-      : `<span class="geo-dot on"></span>Nearest saved servo: <strong>${esc(n.s.name)}</strong>, ${kmLabel(n.km)} away. Working somewhere else? <button type="button" class="link inline" data-action="add-station">Add this servo</button>`;
+    if (pickMap) note.innerHTML = `<span class="geo-dot on"></span>You're at <strong>${esc(fresh[0].name)}</strong> (${kmLabel(fresh[0].km)}). It'll be saved for next time.`;
+    else if (n && n.km <= 2) note.innerHTML = `<span class="geo-dot on"></span>You're at <strong>${esc(n.s.name)}</strong> (${kmLabel(n.km)})`;
+    else if (n) note.innerHTML = `<span class="geo-dot on"></span>Nearest saved servo: <strong>${esc(n.s.name)}</strong>, ${kmLabel(n.km)} away. Working somewhere else? <button type="button" class="link inline" data-action="add-station">Add this servo</button>`;
+    else note.innerHTML = 'No servos found near you. <button type="button" class="link inline" data-action="add-station">Add this servo</button>';
     sel.classList.add('flash');
   } catch (e) {
     if (!document.body.contains(note)) return;
@@ -314,8 +353,12 @@ async function addStationSheet() {
   try { here = await getPosition(); } catch { /* saved without a location */ }
   const nearest = here ? S.stations.filter((s) => s.lat != null).map((s) => ({ s, km: distanceKm(here, s) })).sort((a, b) => a.km - b.km)[0] : null;
   const region = nearest?.s.region || S.stations.find((s) => s.id === lastStation())?.region || 'NSW';
+  const mapNear = here ? unsaved(await nearbyServos(here)).slice(0, 6) : [];
+  S.osmChoices = mapNear;
   openSheet(`<h2>Add a servo</h2>
     <p class="muted small" style="margin:-6px 0 0">Any brand. Everyone in your team will see it in their list.</p>
+    ${mapNear.length ? `<h3>Near you</h3><ul class="list map-list">${mapNear.map((o, i) => `<li class="sale" role="button" tabindex="0" data-map="${i}"><div><strong>${esc(o.name)}</strong><span class="muted small">${esc(o.address || '')}</span></div><span class="chip">${kmLabel(o.km)}</span></li>`).join('')}</ul>
+      <h3>Or type it in</h3>` : ''}
     <form id="stationForm" class="stack" autocomplete="off">
       <div class="brand-chips" role="group" aria-label="Brand">${BRANDS.map((b) => `<button type="button" class="chip-btn" data-brand="${esc(b)}">${esc(b)}</button>`).join('')}</div>
       <label class="field">Servo name<input name="name" required minlength="3" maxlength="80" placeholder="e.g. Ampol Rouse Hill"></label>
@@ -326,6 +369,10 @@ async function addStationSheet() {
       <button class="btn btn-primary btn-lg">Save servo</button>
     </form>`);
   const f = $('#stationForm');
+  document.querySelectorAll('#sheetBody [data-map]').forEach((li) => { li.onclick = async () => {
+    try { const o = mapNear[+li.dataset.map]; const id = await saveMapServo(o); try { localStorage.setItem('ww.lastStation', id); } catch { /* private mode */ }
+      if (S.eod && S.shift?.status === 'open') { S.eod.station = id; S.eod.confirmed = true; }
+      closeSheet(); toast(`${o.name} added`, 'good'); route(); } catch (err) { fail(err); } }; });
   f.querySelectorAll('[data-brand]').forEach((b) => { b.onclick = () => {
     const cur = f.name.value.replace(new RegExp(`^(${BRANDS.map((x) => x.replace(/[-]/g, '\\-')).join('|')})\\s*`, 'i'), '');
     f.name.value = `${b.dataset.brand} ${cur}`.trimEnd() + (cur ? '' : ' ');
@@ -400,7 +447,9 @@ async function renderHome() {
     const flt = f.float.value.trim() ? parseMoney(f.float.value) : 0;
     if (flt === null) return toast('Float must be an amount like 50 or 50.00', 'bad');
     busy(btn, true);
-    try { try { localStorage.setItem('ww.lastStation', f.station.value); localStorage.setItem('ww.lastFloat', f.float.value.trim()); } catch { /* private mode */ } await rpc('start_shift', { p_station: f.station.value || null, p_opening_float_cents: flt }); await loadShift(); location.hash = '#sell'; route(); } catch (err) { fail(err); } finally { busy(btn, false); }
+    try {
+      if (f.station.value.startsWith('map:')) { const o = S.osmChoices[+f.station.value.slice(4)]; const sid = await saveMapServo(o); f.station.innerHTML = `<option value="${sid}" selected>${esc(o.name)}</option>`; }
+      try { localStorage.setItem('ww.lastStation', f.station.value); localStorage.setItem('ww.lastFloat', f.float.value.trim()); } catch { /* private mode */ } await rpc('start_shift', { p_station: f.station.value || null, p_opening_float_cents: flt }); await loadShift(); toast('Shift started. Tap End of day when you finish.', 'good'); route(); } catch (err) { fail(err); } finally { busy(btn, false); }
   };
 }
 
@@ -712,7 +761,11 @@ async function checkWhere() {
     if (!document.body.contains(out)) return;
     const near = S.myStations.filter((x) => x.lat != null).map((x) => ({ s: x, km: distanceKm(here, x) })).sort((a, b) => a.km - b.km)[0];
     const curKm = cur?.lat != null ? distanceKm(here, cur) : null;
-    if (curKm !== null && curKm <= 2) out.innerHTML = `<span class="geo-dot dark on"></span>Your phone is ${kmLabel(curKm)} from here.`;
+    const map = (!near || near.km > 0.25) && !(curKm !== null && curKm <= 0.25) ? unsaved(await nearbyServos(here)).filter((o) => o.km <= 0.3)[0] : null;
+    if (!document.body.contains(out)) return;
+    if (curKm !== null && curKm <= 0.25) out.innerHTML = `<span class="geo-dot dark on"></span>Your phone is ${kmLabel(curKm)} from here.`;
+    else if (map) { S.osmChoices = [map]; out.innerHTML = `<span class="geo-dot dark on"></span>Your phone says you're at <strong>${esc(map.name)}</strong> (${kmLabel(map.km)}). <button class="link inline" data-action="eod-use-map">Use that</button>`; }
+    else if (curKm !== null && curKm <= 2) out.innerHTML = `<span class="geo-dot dark on"></span>Your phone is ${kmLabel(curKm)} from here.`;
     else if (near && near.km <= 2 && near.s.id !== E.station) {
       out.innerHTML = `<span class="geo-dot dark on"></span>Your phone says you're at <strong>${esc(near.s.name)}</strong> (${kmLabel(near.km)}). <button class="link inline" data-action="eod-use" data-id="${near.s.id}">Use that</button>`;
     } else out.textContent = curKm !== null ? `Your phone is ${kmLabel(curKm)} from this servo. Use Change if you worked somewhere else.` : '';
@@ -1174,6 +1227,7 @@ view.addEventListener('click', async (e) => {
       case 'eod-change': { $('#wherePick').hidden = false; el.hidden = true; const sel = $('#whereSel'); sel.focus(); sel.onchange = () => { S.eod.station = sel.value; $('.where-name').textContent = S.stations.find((x) => x.id === sel.value)?.name || ''; checkWhere(); }; break; }
       case 'eod-where': S.eod.confirmed = false; renderClose(); break;
       case 'eod-use': S.eod.station = id; S.eod.confirmed = true; renderClose(); toast('Station updated', 'good'); break;
+      case 'eod-use-map': { const sid = await saveMapServo(S.osmChoices[0]); S.eod.station = sid; S.eod.confirmed = true; renderClose(); toast('Station saved and updated', 'good'); break; }
       case 'eod-inc': case 'eod-dec': { const i = view.querySelector(`.counter-val[data-code="${el.dataset.code}"]`); i.value = Math.max(0, Math.min(1000, (parseInt(i.value, 10) || 0) + (a === 'eod-inc' ? 1 : -1))); S.eod.paint(); i.classList.remove('bump'); void i.offsetWidth; i.classList.add('bump'); break; }
       case 'eod-close': await submitEod(true); break;
       case 'eod-save': await submitEod(false); break;
