@@ -112,9 +112,19 @@ async function loadNotifications() {
 
 // ---------------------------------------------------------------- shell
 function setNav(route) {
-  document.querySelectorAll('.tabbar a').forEach((a) => a.setAttribute('aria-current', a.dataset.route === route ? 'page' : 'false'));
+  const r = ['sell', 'close'].includes(route) ? 'home' : route === 'admin' ? 'settings' : route;
+  document.querySelectorAll('.tabbar a').forEach((a) => a.setAttribute('aria-current', a.dataset.route === r ? 'page' : 'false'));
   $('#teamTab').hidden = !isManager();
+  requestAnimationFrame(moveLens);
 }
+/** Slide the glass lens under the current tab. */
+function moveLens() {
+  const bar = document.querySelector('.tabbar'); const lens = bar?.querySelector('.lens'); const cur = bar?.querySelector('a[aria-current="page"]');
+  if (!lens) return;
+  if (!cur || !cur.offsetWidth) { lens.style.opacity = '0'; return; }
+  lens.style.opacity = '1'; lens.style.width = `${cur.offsetWidth}px`; lens.style.transform = `translateX(${cur.offsetLeft}px)`;
+}
+window.addEventListener('resize', () => requestAnimationFrame(moveLens));
 
 // Header hides while scrolling down and slides back on the way up; the tab bar tucks in slightly.
 {
@@ -425,20 +435,22 @@ async function renderHome() {
     shiftCard = `<section class="card hero-card">
       <div class="row-between"><h2>On shift</h2><span class="chip good">Since ${timeOf(sh.opened_at)}</span></div>
       <p class="muted">${esc(st?.name || 'No station')}</p>
-      <div class="kpis">${S.products.map((p) => kpi(esc(p.name), r?.units?.[p.code] ?? 0)).join('')}
-        ${kpi('Sales today', money(r?.expected_cents ?? 0))}${kpi('Commission today', money(r?.commission_cents ?? 0))}</div>
-      <div class="btn-row"><a class="btn btn-primary btn-lg" href="#close">End of day</a><a class="btn btn-lg" href="#sell">Record a sale</a></div>
+      <div class="kpis" id="shiftStats">${shiftStatsHtml()}</div>
+      <a class="btn btn-primary btn-lg" href="#close">End of day</a>
       <button class="link" data-action="delete-shift" data-id="${sh.id}" data-what="shift">Started by mistake? Delete this shift</button>
     </section>`;
   }
   const notes = S.notifications.map((n) => `<li class="notif"><div><strong>${esc(n.title)}</strong>${n.body ? `<span class="muted">${esc(n.body)}</span>` : ''}</div>
     <div class="notif-actions">${n.link ? `<a class="btn btn-sm" href="${esc(n.link)}">Open</a>` : ''}<button class="btn btn-sm btn-ghost" data-action="read-notif" data-id="${n.id}">Dismiss</button></div></li>`).join('');
+  const onShift = sh && sh.status === 'open';
   view.innerHTML = `
     ${shiftCard}
+    ${onShift ? '<div class="section-title"><h2>Quick sale</h2></div><div id="sellArea" class="sell-area"></div>' : ''}
     ${notes ? `<section class="card"><h2>Needs attention</h2><ul class="list">${notes}</ul></section>` : ''}
     ${week ? `<section class="card"><div class="row-between"><h2>This week</h2><span class="muted small">to ${dayLabel(weekEnd)}</span></div>
       <div class="kpis">${kpi('Commission', money(week.totals.commission_cents), 'before incentive')}${kpi('Sales', money(week.totals.expected_cents))}
       ${S.products.map((p) => kpi(esc(p.name), week.units?.[p.code] ?? 0)).join('')}${kpi('Over / short', signedMoney(week.totals.variance_cents))}</div></section>` : ''}`;
+  if (onShift) renderSell();
   const f = $('#startForm');
   if (f) locateStations(f);
   if (f) f.onsubmit = async (e) => {
@@ -451,6 +463,11 @@ async function renderHome() {
       if (f.station.value.startsWith('map:')) { const o = S.osmChoices[+f.station.value.slice(4)]; const sid = await saveMapServo(o); f.station.innerHTML = `<option value="${sid}" selected>${esc(o.name)}</option>`; }
       try { localStorage.setItem('ww.lastStation', f.station.value); localStorage.setItem('ww.lastFloat', f.float.value.trim()); } catch { /* private mode */ } await rpc('start_shift', { p_station: f.station.value || null, p_opening_float_cents: flt }); await loadShift(); toast('Shift started. Tap End of day when you finish.', 'good'); route(); } catch (err) { fail(err); } finally { busy(btn, false); }
   };
+}
+
+function shiftStatsHtml() {
+  const r = S.recon;
+  return `${S.products.map((p) => kpi(esc(p.name), r?.units?.[p.code] ?? 0)).join('')}${kpi('Sales today', money(r?.expected_cents ?? 0))}${kpi('Commission today', money(r?.commission_cents ?? 0))}`;
 }
 
 function reconSummary(r) {
@@ -472,8 +489,12 @@ function cartTotal() {
   return S.products.reduce((t, p) => t + (S.cart[p.id] || 0) * (currentPrice(p.id, S.shift?.station_id) || 0), 0);
 }
 
+/** Quick sale lives on Home, under the shift card. Re-renders only its own area (and the shift stats). */
 function renderSell() {
-  if (!S.shift || S.shift.status !== 'open') { view.innerHTML = `<section class="card"><h2>No open shift</h2><p class="muted">Start your shift on Home first.</p><a class="btn btn-primary btn-lg" href="#home">Go to Home</a></section>`; return; }
+  const area = $('#sellArea');
+  if (!area) return; // not on Home
+  if (!S.shift || S.shift.status !== 'open') { area.innerHTML = ''; return; }
+  const stats = $('#shiftStats'); if (stats) stats.innerHTML = shiftStatsHtml();
   const aggregate = S.shift.entry_mode === 'aggregate';
   const pending = outboxItems().filter((i) => i.args.p_shift === S.shift.id && i.fn === 'record_sale');
   const total = cartTotal();
@@ -494,13 +515,12 @@ function renderSell() {
     ...S.sales.slice(0, 25).map((s) => ({ ...s, total: s.lines.reduce((t, l) => t + l.qty * l.unit_price_cents - l.discount_cents, 0) * (s.kind === 'refund' ? -1 : 1) })),
   ];
   const nameOf = (l) => S.products.find((p) => p.id === l.product_id || p.code === l.code)?.name || '?';
-  view.innerHTML = `
-    ${aggregate ? `<p class="notice">This shift was entered as a day total. Undo it below to record individual sales.</p>` : ''}
+  area.innerHTML = `
+    ${aggregate ? `<p class="notice">Today's totals were saved at End of day. Undo that total below to record individual sales.</p>` : ''}
     <section class="card sell">
       <div class="seg" role="radiogroup" aria-label="Type">
         <button role="radio" aria-checked="${S.mode === 'sale'}" data-action="mode" data-mode="sale">Sale</button>
         <button role="radio" aria-checked="${S.mode === 'refund'}" data-action="mode" data-mode="refund">Refund</button>
-        <button role="radio" aria-checked="${S.mode === 'aggregate'}" data-action="mode" data-mode="aggregate">Day total</button>
       </div>
       <div class="tiles">${tiles}</div>
       ${S.mode === 'sale' ? `
@@ -1281,7 +1301,7 @@ $('#sheet').addEventListener('change', async (e) => {
 });
 
 // ---------------------------------------------------------------- router & boot
-const ROUTES = { home: renderHome, sell: renderSell, receipts: renderReceipts, close: renderClose, history: renderHistory, invoices: renderInvoices, team: renderTeam, settings: renderSettings, admin: renderAdmin };
+const ROUTES = { home: renderHome, sell: async () => { await renderHome(); $('#sellArea')?.scrollIntoView({ behavior: 'smooth', block: 'start' }); }, receipts: renderReceipts, close: renderClose, history: renderHistory, invoices: renderInvoices, team: renderTeam, settings: renderSettings, admin: renderAdmin };
 
 async function route() {
   const name = (location.hash.slice(1) || 'home').split('?')[0];

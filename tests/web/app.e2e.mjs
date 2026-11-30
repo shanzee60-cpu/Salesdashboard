@@ -37,7 +37,7 @@ page.on('pageerror', (e) => errors.push(e.message));
 page.on('console', (m) => { if (/Content Security Policy|Refused to/i.test(m.text())) errors.push(`CSP: ${m.text()}`); });
 page.on('dialog', (d) => { errors.push(`native dialog: ${d.message()}`); d.dismiss(); });
 const results = [];
-const step = async (name, fn) => { try { await fn(); results.push(`PASS  ${name}`); } catch (e) { results.push(`FAIL  ${name}  ${e.message.split('\n')[0]}`); } };
+const step = async (name, fn) => { try { await fn(); results.push(`PASS  ${name}`); } catch (e) { results.push(`FAIL  ${name}  ${e.message.split('\n').slice(0,4).join(' | ')}`); } };
 const calls = (fn) => page.evaluate((f) => window.__mock.calls.filter((c) => c.fn === f), fn);
 const text = (sel) => page.locator(sel).first().textContent();
 const noHScroll = async () => { const { sw, cw } = await page.evaluate(() => ({ sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth })); assert.ok(sw <= cw, `horizontal scroll ${sw}>${cw}`); };
@@ -79,8 +79,9 @@ await step('start shift with station and float', async () => {
   assert.equal(c.args.p_station, 'st-1');
 });
 await step('a cash sale takes three taps and sends exact cents', async () => {
-  await page.click('a[data-route=sell]');
-  await page.getByRole('button', { name: /Record sale/ }).waitFor();
+  // Quick sale is part of Home now (no separate Sell tab)
+  assert.equal(await page.locator('a[data-route=sell]').count(), 0);
+  await page.locator('#sellArea').getByRole('button', { name: /Record sale/ }).waitFor();
   await page.locator('.tile-main').first().click(); // WakaWax +1
   await page.locator('.tile-main').first().click(); // +1 = 2
   await page.getByRole('button', { name: /Record sale \$50\.00/ }).click();
@@ -137,7 +138,7 @@ await step('offline sale is kept on the phone and replayed once when back online
   assert.equal(after.at(-1).args.p_lines[0].product_id, 'p-mf');
 });
 await step('end of day: confirm where, enter card and cash, close; recorded sales are used', async () => {
-  await page.goto(page.url().replace(/#.*$/, '#close'));
+  await page.goto(page.url().split('#')[0] + '#close');
   await page.getByRole('heading', { name: 'End of day' }).waitFor();
   assert.equal(await page.locator('#numbersCard').getAttribute('aria-disabled'), 'true', 'numbers locked until location is confirmed');
   await page.getByRole('button', { name: "Yes, that's right" }).click();
@@ -181,7 +182,7 @@ await step('imported invoice from months ago is in the week list and shows bottl
       { id: 'l2', invoice_id: 'inv-old', position: 2, item: 'Microfibers', qty: 3, rate_cents: 300, amount_cents: 900, kind: 'product' },
       { id: 'l3', invoice_id: 'inv-old', position: 3, item: 'Extras', qty: 1, rate_cents: 7500, amount_cents: 7500, kind: 'extras' });
   });
-  await page.goto(page.url().replace(/#.*$/, '#home'));
+  await page.goto(page.url().split('#')[0] + '#home');
   await page.click('a[data-route=invoices]');
   await page.locator('#weekPick option[value="2026-03-09"]').waitFor({ state: 'attached' });
   assert.ok(await page.locator('#weekPick option').count() > 10, 'more than 10 weeks listed');
@@ -214,7 +215,7 @@ await step('shift detail sheet scrolls when its content is taller than the scree
   assert.equal(ov, 'auto');
 });
 await step('admin can open the admin screen; tap targets are large enough', async () => {
-  await page.goto(page.url().replace(/#.*$/, '#admin'));
+  await page.goto(page.url().split('#')[0] + '#admin');
   await page.getByRole('heading', { name: 'Google Form paperwork' }).waitFor();
   const small = await page.evaluate(() => [...document.querySelectorAll('.tabbar a, .btn:not(.btn-sm)')].filter((e) => e.offsetParent && e.getBoundingClientRect().height < 44).length);
   assert.equal(small, 0);
@@ -222,16 +223,16 @@ await step('admin can open the admin screen; tap targets are large enough', asyn
 });
 
 await step('delete a shift, start again, and close with day totals using the counters', async () => {
-  await page.goto(page.url().replace(/#.*$/, '#close'));
+  await page.goto(page.url().split('#')[0] + '#close');
   await page.getByRole('button', { name: 'Delete this shift' }).click();
   await page.fill('#askInput', 'started by mistake');
   await page.click('#askOk');
   await page.waitForFunction(() => window.__mock.calls.some((c) => c.fn === 'cancel_shift'));
-  await page.goto(page.url().replace(/#.*$/, '#home'));
+  await page.goto(page.url().split('#')[0] + '#home');
   await page.getByRole('heading', { name: "Start today's shift" }).waitFor();
   assert.equal(await page.locator('input[name=float]').inputValue(), '50', 'float remembered from last time');
   await page.getByRole('button', { name: 'Start shift' }).click();
-  await page.goto(page.url().replace(/#.*$/, '#close'));
+  await page.goto(page.url().split('#')[0] + '#close');
   await page.getByRole('button', { name: "Yes, that's right" }).click();
   for (let i = 0; i < 3; i++) await page.click('[data-action=eod-inc][data-code=WW]');
   await page.fill('.counter-val[data-code=MF]', '2');
@@ -248,7 +249,7 @@ await step('delete a shift, start again, and close with day totals using the cou
 
 await step('at a servo that is not saved yet, the map finds it, selects it and saves it on start', async () => {
   await ctx.setGeolocation({ latitude: -33.67812, longitude: 150.86350 });
-  await page.goto(page.url().replace(/#.*$/, '#home')); await page.reload();
+  await page.goto(page.url().split('#')[0] + '#home'); await page.reload();
   await page.locator('#geoNote').getByText(/You're at 7-Eleven Riverstone/).waitFor();
   assert.equal(await page.locator('select[name=station]').inputValue(), 'map:0');
   await page.getByRole('button', { name: 'Start shift' }).click();
@@ -263,7 +264,7 @@ await step('at a servo that is not saved yet, the map finds it, selects it and s
 });
 
 if (process.env.SHOTS) {
-  await page.goto(page.url().replace(/#.*$/, '#sell'));
+  await page.goto(page.url().split('#')[0] + '#sell');
   await page.waitForTimeout(300);
   await page.screenshot({ path: `${process.env.SHOTS}/sell.png` });
 }
