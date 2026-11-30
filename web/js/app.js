@@ -527,6 +527,8 @@ async function shiftDetail(id) {
 }
 
 // ---------------------------------------------------------------- INVOICES
+/** Imported invoices keep the number exactly as printed (it may repeat or be blank). */
+const invLabel = (i) => (i.number ? `#${i.number}` : i.imported ? (i.printed_number ? `#${i.printed_number} (imported)` : 'Imported, no number') : 'Draft');
 async function renderInvoices(selectedEnd) {
   const end = selectedEnd || periodEnd(addDays(todayKey(), -1), S.org.week_start_dow, S.org.week_length_days);
   const ends = []; for (let i = 0, k = periodEnd(todayKey(), S.org.week_start_dow, S.org.week_length_days); i < 10; i++, k = addDays(k, -7)) ends.push(k);
@@ -541,7 +543,7 @@ async function renderInvoices(selectedEnd) {
     <section class="card"><div class="row-between"><h2>Invoice</h2>
       <select id="weekPick" aria-label="Week">${ends.map((k) => `<option value="${k}" ${k === end ? 'selected' : ''}>w/e ${dayLabel(k)}</option>`).join('')}</select></div>
       ${!profile.length ? '<p class="flag block">Add your invoice details in Settings first.</p>' : ''}
-      ${inv ? `<div class="row-between"><span class="chip ${inv.status === 'paid' ? 'good' : inv.status === 'draft' ? '' : 'warn'}">${inv.status === 'draft' ? 'Draft' : `#${inv.number} · ${inv.status}`}</span>
+      ${inv ? `<div class="row-between"><span class="chip ${inv.status === 'paid' ? 'good' : inv.status === 'draft' ? '' : 'warn'}">${inv.status === 'draft' ? 'Draft' : `${invLabel(inv)} · ${inv.status}`}</span>
         <span class="muted small">${dayLabel(inv.period_start)} – ${dayLabel(inv.period_end)}</span></div>` : ''}
       ${!inv || inv.status === 'draft' ? `<form id="incForm" class="row-2 inline-form"><label class="field">This week's incentive<input name="inc" inputmode="decimal" value="${inc[0] ? (inc[0].amount_cents / 100).toFixed(2) : ''}" placeholder="0.00"></label><button class="btn">Save</button></form>` : ''}
       ${inv ? `<div class="table-wrap"><table><thead><tr><th>Item</th><th>Qty</th><th>Rate</th><th>Amount</th></tr></thead><tbody>
@@ -555,7 +557,7 @@ async function renderInvoices(selectedEnd) {
         ${inv && ['issued', 'overdue'].includes(inv.status) ? `<button class="btn" data-action="paid-invoice" data-id="${inv.id}">Mark paid</button><button class="btn btn-ghost" data-action="revise-invoice" data-id="${inv.id}">Correct it</button>` : ''}
       </div></section>
     <section class="card"><h2>All invoices</h2><ul class="list">${invs.filter((i) => i.status !== 'draft').map((i) => `<li class="sale" data-action="pick-week" data-end="${i.period_end}" role="button" tabindex="0">
-      <div><strong>#${i.number}${i.revision > 1 ? ` (rev ${i.revision})` : ''}</strong><span class="muted small">w/e ${dayLabel(i.period_end)} · ${i.status}</span></div><span>${money(i.total_cents)}</span></li>`).join('') || '<li class="empty">None issued yet.</li>'}</ul></section>`;
+      <div><strong>${invLabel(i)}${i.revision > 1 ? ` (rev ${i.revision})` : ''}</strong><span class="muted small">${i.imported ? longDate(i.issue_date) : `w/e ${dayLabel(i.period_end)}`} · ${i.status}</span></div><span>${money(i.total_cents)}</span></li>`).join('') || '<li class="empty">None issued yet.</li>'}</ul></section>`;
   $('#weekPick').onchange = (e) => renderInvoices(e.target.value);
   const f = $('#incForm');
   if (f) f.onsubmit = async (e) => {
@@ -569,11 +571,12 @@ async function renderInvoices(selectedEnd) {
 async function downloadInvoice(id) {
   const [inv] = await select('invoices', (q) => q.eq('id', id));
   if (!inv?.snapshot) return toast('Issue the invoice first', 'bad');
-  const blob = await invoicePdf({ number: inv.number, date: invoiceDate(inv.issue_date), profile: inv.snapshot.profile, lines: inv.snapshot.lines,
+  const number = inv.number ?? inv.printed_number ?? '';
+  const blob = await invoicePdf({ number, date: invoiceDate(inv.issue_date), profile: inv.snapshot.profile, lines: inv.snapshot.lines,
     subtotal_cents: inv.subtotal_cents, gst_cents: inv.gst_cents, total_cents: inv.total_cents });
-  const name = `Invoice-${inv.number}.pdf`;
+  const name = `Invoice-${number || inv.issue_date}.pdf`;
   const file = new File([blob], name, { type: 'application/pdf' });
-  uploadInvoicePdf({ orgId: S.org.id, employeeId: inv.employee_id, invoiceId: inv.id, number: inv.number, blob }).catch(() => {});
+  if (!inv.imported) uploadInvoicePdf({ orgId: S.org.id, employeeId: inv.employee_id, invoiceId: inv.id, number: inv.number, blob }).catch(() => {});
   if (navigator.canShare?.({ files: [file] })) { try { await navigator.share({ files: [file], title: name }); return; } catch { /* fall back to download */ } }
   const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.append(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 2000);

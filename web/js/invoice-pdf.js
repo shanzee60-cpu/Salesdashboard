@@ -29,7 +29,7 @@ export async function invoicePdf(inv) {
   doc.setFont('helvetica', 'normal');
   if (p.abn) doc.text(`ABN: ${p.abn}`, 46, 46.5);
   doc.setFontSize(27.5); doc.text('INVOICE', 573, 50, R);
-  doc.setTextColor(GREY); doc.setFontSize(12); doc.text(`# ${inv.number}`, 570, 68, R);
+  doc.setTextColor(GREY); doc.setFontSize(12); if (inv.number) doc.text(`# ${inv.number}`, 570, 68, R);
 
   doc.setFontSize(BODY); doc.text('Date:', 461, 118.5, R);
   doc.setTextColor(DARK); doc.text(inv.date, 566, 118.5, R);
