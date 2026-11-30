@@ -254,6 +254,7 @@ function renderSetPassword() {
 }
 
 // ---------------------------------------------------------------- HOME
+const lastFloat = () => { try { return localStorage.getItem('ww.lastFloat') || ''; } catch { return ''; } };
 const lastStation = () => { try { return localStorage.getItem('ww.lastStation') || ''; } catch { return ''; } };
 /** Station <option>s grouped by state, so a long list (all Pearl Energy sites) stays easy to scan. */
 function stationOptions(list, selected = '') {
@@ -361,13 +362,14 @@ async function renderHome() {
         </select></label>
         <p id="geoNote" class="geo-note" aria-live="polite"></p>
         <button type="button" class="link add-servo" data-action="add-station">+ Servo not listed? Add it</button>
-        <label class="field">Cash float at start<input name="float" inputmode="decimal" placeholder="0.00" autocomplete="off"></label>
+        <label class="field">Cash float at start<input name="float" inputmode="decimal" placeholder="0.00" autocomplete="off" value="${esc(lastFloat())}"></label>
         <button class="btn btn-primary btn-lg">Start shift</button>
       </form>
       <button class="link" data-action="day-off">Not working today? Mark a day off</button>
     </section>`;
   } else if (sh.status === 'day_off') {
-    shiftCard = `<section class="card"><h2>Day off</h2><p class="muted">${longDate(sh.business_date)} is marked as a day off.</p></section>`;
+    shiftCard = `<section class="card"><h2>Day off</h2><p class="muted">${longDate(sh.business_date)} is marked as a day off.</p>
+      <button class="btn btn-ghost" data-action="delete-shift" data-id="${sh.id}" data-what="day off">Working after all? Undo day off</button></section>`;
   } else if (sh.status === 'closed') {
     shiftCard = `<section class="card"><div class="row-between"><h2>Shift closed</h2><span class="chip good">Closed ${sh.closed_at ? timeOf(sh.closed_at) : ''}</span></div>
       ${reconSummary(r)}<a class="btn btn-lg" href="#close">Paperwork &amp; details</a></section>`;
@@ -378,7 +380,8 @@ async function renderHome() {
       <p class="muted">${esc(st?.name || 'No station')}</p>
       <div class="kpis">${S.products.map((p) => kpi(esc(p.name), r?.units?.[p.code] ?? 0)).join('')}
         ${kpi('Sales today', money(r?.expected_cents ?? 0))}${kpi('Commission today', money(r?.commission_cents ?? 0))}</div>
-      <div class="btn-row"><a class="btn btn-primary btn-lg" href="#sell">Record a sale</a><a class="btn btn-lg" href="#close">Close shift</a></div>
+      <div class="btn-row"><a class="btn btn-primary btn-lg" href="#close">End of day</a><a class="btn btn-lg" href="#sell">Record a sale</a></div>
+      <button class="link" data-action="delete-shift" data-id="${sh.id}" data-what="shift">Started by mistake? Delete this shift</button>
     </section>`;
   }
   const notes = S.notifications.map((n) => `<li class="notif"><div><strong>${esc(n.title)}</strong>${n.body ? `<span class="muted">${esc(n.body)}</span>` : ''}</div>
@@ -397,7 +400,7 @@ async function renderHome() {
     const flt = f.float.value.trim() ? parseMoney(f.float.value) : 0;
     if (flt === null) return toast('Float must be an amount like 50 or 50.00', 'bad');
     busy(btn, true);
-    try { try { localStorage.setItem('ww.lastStation', f.station.value); } catch { /* private mode */ } await rpc('start_shift', { p_station: f.station.value || null, p_opening_float_cents: flt }); await loadShift(); location.hash = '#sell'; route(); } catch (err) { fail(err); } finally { busy(btn, false); }
+    try { try { localStorage.setItem('ww.lastStation', f.station.value); localStorage.setItem('ww.lastFloat', f.float.value.trim()); } catch { /* private mode */ } await rpc('start_shift', { p_station: f.station.value || null, p_opening_float_cents: flt }); await loadShift(); location.hash = '#sell'; route(); } catch (err) { fail(err); } finally { busy(btn, false); }
   };
 }
 
@@ -604,42 +607,151 @@ async function handleReceiptFiles(files) {
 async function renderClose() {
   if (!S.shift || S.shift.status === 'day_off') { view.innerHTML = `<section class="card"><h2>No shift today</h2><a class="btn btn-primary btn-lg" href="#home">Go to Home</a></section>`; return; }
   const sh = S.shift; const r = S.recon; const open = sh.status === 'open';
+  if (!open) {
+    const [job] = await select('submission_jobs', (q) => q.eq('shift_id', sh.id));
+    view.innerHTML = `<section class="card"><div class="row-between"><h2>Shift summary</h2><span class="chip good">Closed</span></div>${reconSummary(r)}
+      ${isManager() ? `<button class="btn btn-ghost" data-action="delete-shift" data-id="${sh.id}" data-what="closed shift">Delete this shift</button>` : ''}</section>
+      ${paperworkCard(job)}`;
+    return;
+  }
   const moves = await select('cash_movements', (q) => q.eq('shift_id', sh.id).is('voided_at', null).order('created_at'));
-  const [job] = await select('submission_jobs', (q) => q.eq('shift_id', sh.id));
+  const ledger = S.sales.some((x) => !x.voided_at && x.kind !== 'aggregate');
+  const agg = S.sales.find((x) => !x.voided_at && x.kind === 'aggregate');
+  const E = S.eod && S.eod.shift === sh.id ? S.eod : (S.eod = {
+    shift: sh.id, station: sh.station_id, confirmed: false,
+    units: Object.fromEntries(S.products.map((p) => [p.code, r?.units?.[p.code] ?? 0])),
+    card: agg || ledger ? (r?.card_cents ?? 0) : null, cash: agg || ledger ? (r?.cash_sales_cents ?? null) : null,
+  });
+  const st = S.stations.find((x) => x.id === E.station);
   view.innerHTML = `
-    <section class="card"><div class="row-between"><h2>${open ? 'Close your shift' : 'Shift summary'}</h2><span class="chip ${open ? '' : 'good'}">${open ? 'Open' : 'Closed'}</span></div>
-      ${reconSummary(r)}</section>
-    ${open ? `<section class="card"><h2>Cash</h2>
-      <form id="cashForm" class="stack">
-        <div class="row-2"><label class="field">Float at start<input name="float" inputmode="decimal" value="${(sh.opening_float_cents / 100).toFixed(2)}"></label>
-        <label class="field">Cash in hand now<input name="count" inputmode="decimal" value="${sh.closing_cash_count_cents === null ? '' : (sh.closing_cash_count_cents / 100).toFixed(2)}" placeholder="Count it"></label></div>
-        <button class="btn">Save cash count</button></form>
-      <h3>Cash handed over or paid out</h3>
-      <ul class="list">${moves.map((m) => `<li class="sale"><div><strong>${money(m.amount_cents)}</strong><span class="muted small">${({ handover: 'Handed to manager', expense: 'Paid out', other_out: 'Taken out', other_in: 'Put in (not a sale)', float_in: 'Extra float' })[m.kind]}${m.note ? ` · ${esc(m.note)}` : ''}</span></div>
-        <button class="btn btn-sm btn-ghost" data-action="void-cash" data-id="${m.id}">Remove</button></li>`).join('') || '<li class="empty">None</li>'}</ul>
-      <form id="moveForm" class="stack"><div class="row-2"><label class="field">Type<select name="kind">
-        <option value="handover">Handed to manager</option><option value="expense">Paid out (expense)</option>
-        <option value="float_in">Extra float added</option><option value="other_in">Cash put in (not a sale)</option><option value="other_out">Cash taken out</option></select></label>
-        <label class="field">Amount<input name="amount" inputmode="decimal" placeholder="0.00"></label></div>
-        <label class="field">Note<input name="note" placeholder="Who / why"></label><button class="btn">Add</button></form>
+    <section class="card eod-head"><div class="row-between"><h2>End of day</h2><span class="chip">${longDate(sh.business_date)}</span></div>
+      <ol class="steps"><li class="${E.confirmed ? 'done' : 'now'}">Where</li><li class="${E.confirmed ? 'now' : ''}">Numbers</li><li>Close</li></ol></section>
+
+    <section class="card step-card ${E.confirmed ? 'collapsed' : ''}" id="whereCard">
+      <div class="row-between"><h2><span class="step-no">1</span>Where were you today?</h2>${E.confirmed ? '<button class="link" data-action="eod-where">Change</button>' : ''}</div>
+      <p class="where-name">${esc(st?.name || 'No station picked')}</p>
+      <p id="whereGeo" class="muted small"></p>
+      ${E.confirmed ? '' : `<div id="wherePick" hidden><select id="whereSel" aria-label="Station">${stationOptions(S.myStations, E.station)}</select>
+        <button type="button" class="link" data-action="add-station">+ Not listed? Add this servo</button></div>
+      <div class="btn-row"><button class="btn btn-primary btn-lg" data-action="eod-confirm">Yes, that's right</button><button class="btn btn-lg" data-action="eod-change">Change</button></div>`}
     </section>
-    <section class="card"><label class="field">Notes for today (optional)<textarea id="shiftNotes" rows="2">${esc(sh.notes || '')}</textarea></label>
-      <button class="btn btn-primary btn-xl" data-action="close-shift">Close shift</button></section>` : ''}
-    ${!open ? paperworkCard(job) : ''}`;
-  const cf = $('#cashForm');
-  if (cf) cf.onsubmit = async (e) => {
-    e.preventDefault();
-    const count = parseMoney(cf.count.value); const flt = parseMoney(cf.float.value || '0');
-    if (count === null || flt === null) return toast('Enter amounts like 120 or 120.50 (0 if none)', 'bad');
-    try { await rpc('set_cash_count', { p_shift: sh.id, p_closing_cash_cents: count, p_opening_float_cents: flt }); await loadShift(); renderClose(); toast('Cash count saved', 'good'); } catch (err) { fail(err); }
+
+    <section class="card step-card ${E.confirmed ? '' : 'locked'}" id="numbersCard" ${E.confirmed ? '' : 'aria-disabled="true"'}>
+      <h2><span class="step-no">2</span>Your numbers</h2>
+      ${ledger ? `<p class="notice small">You recorded ${S.sales.filter((x) => !x.voided_at).length} sale(s) in the app today, so those bottle counts are used.</p>` : ''}
+      <div class="counters">${S.products.map((p) => `<div class="counter">
+        <span class="counter-name">${esc(p.name)}</span>
+        <div class="counter-ctl"><button type="button" class="round" data-action="eod-dec" data-code="${p.code}" aria-label="One less ${esc(p.name)}" ${ledger ? 'disabled' : ''}>−</button>
+        <input class="counter-val" inputmode="numeric" data-code="${p.code}" value="${E.units[p.code] || 0}" aria-label="${esc(p.name)} sold" ${ledger ? 'readonly' : ''}>
+        <button type="button" class="round" data-action="eod-inc" data-code="${p.code}" aria-label="One more ${esc(p.name)}" ${ledger ? 'disabled' : ''}>+</button></div></div>`).join('')}</div>
+      <div class="row-2"><label class="field">Card total<input id="eodCard" inputmode="decimal" placeholder="0.00" value="${E.card === null ? '' : (E.card / 100).toFixed(2)}"></label>
+        <label class="field">Cash taken<input id="eodCash" inputmode="decimal" placeholder="0.00" value="${E.cash === null ? '' : (E.cash / 100).toFixed(2)}"></label></div>
+      <p class="muted small" style="margin:-6px 0 0">Cash taken = cash from sales only, not your float${sh.opening_float_cents ? ` (${money(sh.opening_float_cents)})` : ''}.</p>
+      <div class="live" id="eodLive"></div>
+      <details class="more"><summary>Float, handovers &amp; expenses</summary>
+        <form id="floatForm" class="row-2 inline-form"><label class="field">Float at start<input name="float" inputmode="decimal" value="${(sh.opening_float_cents / 100).toFixed(2)}"></label><button class="btn">Save float</button></form>
+        <ul class="list">${moves.map((m) => `<li class="sale"><div><strong>${money(m.amount_cents)}</strong><span class="muted small">${({ handover: 'Handed to manager', expense: 'Paid out', other_out: 'Taken out', other_in: 'Put in (not a sale)', float_in: 'Extra float' })[m.kind]}${m.note ? ` · ${esc(m.note)}` : ''}</span></div>
+          <button class="btn btn-sm btn-ghost" data-action="void-cash" data-id="${m.id}">Remove</button></li>`).join('')}</ul>
+        <form id="moveForm" class="stack"><div class="row-2"><label class="field">Type<select name="kind">
+          <option value="handover">Handed to manager</option><option value="expense">Paid out (expense)</option>
+          <option value="float_in">Extra float added</option><option value="other_in">Cash put in (not a sale)</option><option value="other_out">Cash taken out</option></select></label>
+          <label class="field">Amount<input name="amount" inputmode="decimal" placeholder="0.00"></label></div>
+          <label class="field">Note<input name="note" placeholder="Who / why"></label><button class="btn">Add</button></form>
+      </details>
+    </section>
+
+    <section class="card step-card ${E.confirmed ? '' : 'locked'}">
+      <h2><span class="step-no">3</span>Close</h2>
+      <label class="field">Notes (optional)<textarea id="shiftNotes" rows="2" placeholder="Anything unusual today">${esc(sh.notes || '')}</textarea></label>
+      <button class="btn btn-primary btn-xl" data-action="eod-close">Close shift</button>
+      <div class="btn-row"><button class="btn" data-action="eod-save">Save, close later</button>
+        <button class="btn btn-ghost danger-text" data-action="delete-shift" data-id="${sh.id}" data-what="shift">Delete shift</button></div>
+    </section>`;
+
+  const readNumbers = () => {
+    view.querySelectorAll('.counter-val').forEach((i) => { const n = parseInt(i.value, 10); E.units[i.dataset.code] = Number.isFinite(n) && n >= 0 ? Math.min(n, 1000) : 0; });
+    const c = $('#eodCard').value.trim(); const k = $('#eodCash').value.trim();
+    E.card = c ? parseMoney(c) : null; E.cash = k ? parseMoney(k) : null;
+  };
+  const paint = () => {
+    readNumbers();
+    const value = S.products.reduce((t, p) => t + (E.units[p.code] || 0) * (currentPrice(p.id, E.station) || 0), 0);
+    const taken = (E.card || 0) + (E.cash || 0);
+    const extras = taken - value;
+    const bottles = S.products.map((p) => `${E.units[p.code] || 0} ${esc(p.code)}`).join(' · ');
+    $('#eodLive').innerHTML = `<div><span>Product value</span><strong>${money(value)}</strong></div><div><span>Taken (card + cash)</span><strong>${money(taken)}</strong></div>
+      <div class="${extras < 0 ? 'down' : extras > 0 ? 'up' : ''}"><span>Extras</span><strong>${extras < 0 ? '−' : extras > 0 ? '+' : ''}${money(Math.abs(extras))}</strong></div>
+      <p class="muted small">${bottles}${extras < 0 ? ' · short: check the numbers' : ''}</p>`;
+  };
+  E.paint = paint;
+  view.querySelectorAll('.counter-val, #eodCard, #eodCash').forEach((i) => { i.oninput = paint; i.onfocus = () => i.select(); });
+  paint();
+  if (!E.confirmed) checkWhere();
+  const ff = $('#floatForm');
+  ff.onsubmit = async (e) => {
+    e.preventDefault(); const flt = parseMoney(ff.float.value || '0');
+    if (flt === null) return toast('Enter the float like 50 or 50.00', 'bad');
+    try { await rpc('set_cash_count', { p_shift: sh.id, p_closing_cash_cents: sh.closing_cash_count_cents ?? 0, p_opening_float_cents: flt }); await loadShift(); renderClose(); toast('Float saved', 'good'); } catch (err) { fail(err); }
   };
   const mf = $('#moveForm');
-  if (mf) mf.onsubmit = async (e) => {
+  mf.onsubmit = async (e) => {
     e.preventDefault();
     const amt = parseMoney(mf.amount.value);
     if (!amt) return toast('Enter the amount', 'bad');
     try { await write('add_cash_movement', { p_shift: sh.id, p_client_id: uuid(), p_kind: mf.kind.value, p_amount_cents: amt, p_note: mf.note.value.trim() || null }); await loadShift(); renderClose(); } catch (err) { fail(err); }
   };
+}
+
+/** Step 1: compare where the phone is with the shift's station and suggest a switch if they differ. */
+async function checkWhere() {
+  const E = S.eod; const out = $('#whereGeo'); if (!out) return;
+  const cur = S.stations.find((x) => x.id === E.station);
+  out.innerHTML = '<span class="geo-dot dark"></span>Checking your location…';
+  try {
+    const here = await getPosition();
+    if (!document.body.contains(out)) return;
+    const near = S.myStations.filter((x) => x.lat != null).map((x) => ({ s: x, km: distanceKm(here, x) })).sort((a, b) => a.km - b.km)[0];
+    const curKm = cur?.lat != null ? distanceKm(here, cur) : null;
+    if (curKm !== null && curKm <= 2) out.innerHTML = `<span class="geo-dot dark on"></span>Your phone is ${kmLabel(curKm)} from here.`;
+    else if (near && near.km <= 2 && near.s.id !== E.station) {
+      out.innerHTML = `<span class="geo-dot dark on"></span>Your phone says you're at <strong>${esc(near.s.name)}</strong> (${kmLabel(near.km)}). <button class="link inline" data-action="eod-use" data-id="${near.s.id}">Use that</button>`;
+    } else out.textContent = curKm !== null ? `Your phone is ${kmLabel(curKm)} from this servo. Use Change if you worked somewhere else.` : '';
+  } catch { if (document.body.contains(out)) out.textContent = ''; }
+}
+
+async function submitEod(close) {
+  const E = S.eod; const sh = S.shift;
+  E.paint?.();
+  if (!E.confirmed) { toast('Confirm where you worked first', 'bad'); $('#whereCard')?.scrollIntoView({ behavior: 'smooth', block: 'center' }); return; }
+  if (E.card === null || E.cash === null) { toast('Enter the card total and cash taken ($0 if none)', 'bad'); (E.card === null ? $('#eodCard') : $('#eodCash')).focus(); return; }
+  const ledger = S.sales.some((x) => !x.voided_at && x.kind !== 'aggregate');
+  const units = ledger ? null : E.units;
+  if (units && !Object.values(units).some((n) => n > 0)) { toast('Enter how many you sold (or delete the shift / mark a day off)', 'bad'); return; }
+  if (close) {
+    const value = S.products.reduce((t, p) => t + (E.units[p.code] || 0) * (currentPrice(p.id, E.station) || 0), 0);
+    const extras = E.card + E.cash - value;
+    const st = S.stations.find((x) => x.id === E.station);
+    const msg = `Close today's shift?\n\n${st?.name || ''}\n${S.products.map((p) => `${p.name}: ${E.units[p.code] || 0}`).join('\n')}\nCard ${money(E.card)} · Cash ${money(E.cash)}\nExtras ${extras < 0 ? '−' : '+'}${money(Math.abs(extras))}`;
+    if (!(await ask(msg, { ok: 'Close shift' }))) return;
+  }
+  if (outboxItems().length) { toast('Some sales have not synced yet. Wait for signal, then try again.', 'bad'); return; }
+  try {
+    await rpc('end_of_day', { p_shift: sh.id, p_station: E.station, p_units: units, p_card_cents: E.card, p_cash_cents: E.cash, p_notes: $('#shiftNotes')?.value || null, p_close: close });
+    S.eod = null; await loadShift(); renderClose();
+    toast(close ? 'Shift closed. Nice work!' : 'Saved. Close it when you are ready.', 'good');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  } catch (err) { fail(err); }
+}
+
+async function deleteShift(id, what = 'shift') {
+  const why = await ask(`Delete this ${what}? Everything recorded on it is removed from your totals and invoices.`, { ok: 'Delete', danger: true, input: 'Why? e.g. started by mistake' });
+  if (!why) return false;
+  const [s] = await select('shifts', (q) => q.eq('id', id));
+  await rpc('cancel_shift', { p_shift: id, p_reason: why });
+  S.eod = null;
+  if (s?.business_date === todayKey()) await loadShift();
+  toast(what === 'day off' ? 'Day off removed' : 'Shift deleted', 'good');
+  return true;
 }
 
 function paperworkCard(job) {
@@ -687,7 +799,8 @@ async function shiftDetail(id) {
     ${corr.map((c) => `<p class="flag ${c.status === 'open' ? 'warn' : 'info'}">Correction ${c.status}: ${esc(c.message)}</p>`).join('')}
     ${s.legacy ? '<p class="muted small">Imported from the earlier sales log.</p>' : `
     <form id="corrForm" class="stack"><label class="field">Something wrong? Ask for a correction<textarea name="msg" rows="2" placeholder="What needs changing"></textarea></label><button class="btn">Send request</button></form>
-    ${isManager() && s.status === 'closed' ? `<button class="btn btn-ghost" data-action="reopen" data-id="${s.id}">Reopen shift (manager)</button>` : ''}`}`);
+    ${isManager() && s.status === 'closed' ? `<button class="btn btn-ghost" data-action="reopen" data-id="${s.id}">Reopen shift (manager)</button>` : ''}
+    ${s.status !== 'closed' || isManager() ? `<button class="btn btn-ghost danger-text" data-action="delete-shift" data-id="${s.id}" data-what="${s.status === 'day_off' ? 'day off' : 'shift'}">Delete ${s.status === 'day_off' ? 'day off' : 'this shift'}</button>` : ''}`}`);
   const f = $('#corrForm');
   if (f) f.onsubmit = async (e) => { e.preventDefault(); try { await rpc('request_correction', { p_shift: id, p_message: f.msg.value }); toast('Request sent to your manager', 'good'); closeSheet(); } catch (err) { fail(err); } };
 }
@@ -1057,6 +1170,14 @@ view.addEventListener('click', async (e) => {
       case 'pick-week': await renderInvoices(el.dataset.end); window.scrollTo({ top: 0, behavior: 'smooth' }); break;
       case 'invoice-sheet': await invoiceSheet(id); break;
       case 'add-station': await addStationSheet(); break;
+      case 'eod-confirm': { const sel = $('#whereSel'); if (sel && !$('#wherePick').hidden) S.eod.station = sel.value; S.eod.confirmed = true; renderClose(); setTimeout(() => $('#numbersCard')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 60); break; }
+      case 'eod-change': { $('#wherePick').hidden = false; el.hidden = true; const sel = $('#whereSel'); sel.focus(); sel.onchange = () => { S.eod.station = sel.value; $('.where-name').textContent = S.stations.find((x) => x.id === sel.value)?.name || ''; checkWhere(); }; break; }
+      case 'eod-where': S.eod.confirmed = false; renderClose(); break;
+      case 'eod-use': S.eod.station = id; S.eod.confirmed = true; renderClose(); toast('Station updated', 'good'); break;
+      case 'eod-inc': case 'eod-dec': { const i = view.querySelector(`.counter-val[data-code="${el.dataset.code}"]`); i.value = Math.max(0, Math.min(1000, (parseInt(i.value, 10) || 0) + (a === 'eod-inc' ? 1 : -1))); S.eod.paint(); i.classList.remove('bump'); void i.offsetWidth; i.classList.add('bump'); break; }
+      case 'eod-close': await submitEod(true); break;
+      case 'eod-save': await submitEod(false); break;
+      case 'delete-shift': if (await deleteShift(id, el.dataset.what)) route(); break;
       case 'geo-retry': S.pos = null; await locateStations($('#startForm')); break;
       case 'team-range': { const t = JSON.parse(view.dataset.team || '{}'); renderTeam(el.dataset.range, t.employee || '', t.station || ''); break; }
       case 'corr': await rpc('resolve_correction', { p_request: id, p_approve: !!el.dataset.ok, p_note: null }); renderTeam(); break;
@@ -1081,6 +1202,7 @@ $('#sheet').addEventListener('click', async (e) => {
         el.style.setProperty('--zx', `${((e.clientX - r.left) / r.width) * 100}%`); el.style.setProperty('--zy', `${((e.clientY - r.top) / r.height) * 100}%`);
         el.classList.toggle('zoom'); break; }
       case 'pdf-invoice': await downloadInvoice(el.dataset.id); break;
+      case 'delete-shift': if (await deleteShift(el.dataset.id, el.dataset.what)) { closeSheet(); route(); } break;
       case 'reopen': {
         const why = await ask('Reopen this shift so it can be corrected?', { ok: 'Reopen', input: 'Reason' });
         if (!why) break;

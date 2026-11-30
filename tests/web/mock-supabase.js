@@ -59,6 +59,21 @@ const RPC = {
   dashboard_summary: () => ({ totals: { expected_cents: 0, commission_cents: 0, card_cents: 0, cash_cents: 0, variance_cents: 0, hours: 0, shifts: 0 }, units: {}, by_day: [], by_employee: [], by_station: [], paperwork: {}, pending_invoices: 0 }),
   generate_invoice: (a) => { const inv = { id: id(), employee_id: ME, period_start: a.p_period_end, period_end: a.p_period_end, status: 'draft', total_cents: 0, gst_cents: 0, flags: [{ level: 'block', message: 'Enter this week\'s incentive ($0 if none).' }] };
     db.invoices.push(inv); return inv.id; },
+  end_of_day: (a) => {
+    const sh = db.shifts.find((x) => x.id === a.p_shift); if (sh.status !== 'open') throw { message: 'This shift is closed' };
+    if (a.p_station) sh.station_id = a.p_station;
+    if (a.p_units) {
+      db.sales.filter((x) => x.shift_id === sh.id && x.kind === 'aggregate' && !x.voided_at).forEach((x) => { x.voided_at = new Date().toISOString(); });
+      const lines = Object.entries(a.p_units).filter(([, n]) => n > 0).map(([code, qty]) => ({ product_id: code === 'WW' ? WW : MF, qty }));
+      RPC.record_sale({ p_shift: sh.id, p_client_id: id(), p_lines: lines, p_card_cents: a.p_card_cents, p_cash_cents: a.p_cash_cents, p_kind: 'aggregate' });
+    }
+    db.payments.filter((x) => x.shift_id === sh.id && x.note === 'End-of-day card total').forEach((x) => { x.voided_at = new Date().toISOString(); });
+    const other = db.payments.filter((x) => x.shift_id === sh.id && !x.voided_at).reduce((t, x) => t + x.amount_cents, 0);
+    if (a.p_card_cents > other) db.payments.push({ id: id(), shift_id: sh.id, method: 'card', amount_cents: a.p_card_cents - other, source: 'manual', note: 'End-of-day card total', voided_at: null });
+    sh.closing_cash_count_cents = a.p_cash_cents + sh.opening_float_cents;
+    return a.p_close ? RPC.close_shift({ p_shift: sh.id }) : recon(sh.id);
+  },
+  cancel_shift: (a) => { const sh = db.shifts.find((x) => x.id === a.p_shift); sh.status = 'cancelled'; db.sales.filter((x) => x.shift_id === sh.id).forEach((x) => { x.voided_at = new Date().toISOString(); }); },
   mark_day_off: (a) => { db.shifts.push({ id: id(), employee_id: ME, business_date: a.p_business_date, status: 'day_off' }); },
 };
 

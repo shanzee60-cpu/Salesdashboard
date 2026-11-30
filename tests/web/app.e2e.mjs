@@ -130,18 +130,27 @@ await step('offline sale is kept on the phone and replayed once when back online
   assert.equal(after.length, before + 1, 'replayed exactly once');
   assert.equal(after.at(-1).args.p_lines[0].product_id, 'p-mf');
 });
-await step('close shift requires a cash count, then shows reconciliation and paperwork', async () => {
+await step('end of day: confirm where, enter card and cash, close; recorded sales are used', async () => {
   await page.goto(page.url().replace(/#.*$/, '#close'));
-  await page.getByRole('heading', { name: 'Close your shift' }).waitFor();
-  await page.click('[data-action=close-shift]');
-  await page.locator('#toast').getByText(/cash count/i).waitFor();
-  await page.fill('input[name=count]', '75');
-  await page.getByRole('button', { name: 'Save cash count' }).click();
-  await page.locator('#toast').getByText('Cash count saved').waitFor();
-  await page.click('[data-action=close-shift]');
-  await page.locator('#askText').getByText(/Close the shift\?/).waitFor();
+  await page.getByRole('heading', { name: 'End of day' }).waitFor();
+  assert.equal(await page.locator('#numbersCard').getAttribute('aria-disabled'), 'true', 'numbers locked until location is confirmed');
+  await page.getByRole('button', { name: "Yes, that's right" }).click();
+  await page.locator('#numbersCard:not(.locked)').waitFor();
+  assert.ok(await page.locator('.counter-val').first().getAttribute('readonly') !== null, 'counts come from recorded sales');
+  await page.click('[data-action=eod-close]');
+  await page.locator('#toast').getByText(/card total and cash/i).waitFor();
+  await page.fill('#eodCard', '320');
+  await page.fill('#eodCash', '35');
+  await page.locator('#eodLive').getByText('$355.00').waitFor();
+  await page.click('[data-action=eod-close]');
+  await page.locator('#askText').getByText(/Close today's shift\?/).waitFor();
   await page.click('#askOk');
   await page.getByRole('heading', { name: 'Daily paperwork' }).waitFor();
+  const [c] = await calls('end_of_day');
+  assert.equal(c.args.p_units, null);
+  assert.equal(c.args.p_card_cents, 32000);
+  assert.equal(c.args.p_cash_cents, 3500);
+  assert.equal(c.args.p_close, true);
   assert.match(await text('.card .chip'), /Closed/);
   await noHScroll();
 });
@@ -204,6 +213,31 @@ await step('admin can open the admin screen; tap targets are large enough', asyn
   const small = await page.evaluate(() => [...document.querySelectorAll('.tabbar a, .btn:not(.btn-sm)')].filter((e) => e.offsetParent && e.getBoundingClientRect().height < 44).length);
   assert.equal(small, 0);
   await noHScroll();
+});
+
+await step('delete a shift, start again, and close with day totals using the counters', async () => {
+  await page.goto(page.url().replace(/#.*$/, '#close'));
+  await page.getByRole('button', { name: 'Delete this shift' }).click();
+  await page.fill('#askInput', 'started by mistake');
+  await page.click('#askOk');
+  await page.waitForFunction(() => window.__mock.calls.some((c) => c.fn === 'cancel_shift'));
+  await page.goto(page.url().replace(/#.*$/, '#home'));
+  await page.getByRole('heading', { name: "Start today's shift" }).waitFor();
+  assert.equal(await page.locator('input[name=float]').inputValue(), '50', 'float remembered from last time');
+  await page.getByRole('button', { name: 'Start shift' }).click();
+  await page.goto(page.url().replace(/#.*$/, '#close'));
+  await page.getByRole('button', { name: "Yes, that's right" }).click();
+  for (let i = 0; i < 3; i++) await page.click('[data-action=eod-inc][data-code=WW]');
+  await page.fill('.counter-val[data-code=MF]', '2');
+  await page.fill('#eodCard', '60');
+  await page.fill('#eodCash', '40');
+  await page.locator('#eodLive').getByText('$95.00').waitFor(); // 3 x 25 + 2 x 10
+  await page.click('[data-action=eod-close]'); await page.click('#askOk');
+  await page.getByRole('heading', { name: 'Daily paperwork' }).waitFor();
+  const c = (await calls('end_of_day')).at(-1);
+  assert.deepEqual(c.args.p_units, { WW: 3, MF: 2 });
+  const sh = await page.evaluate(() => window.__mock.db.shifts.filter((x) => x.status !== 'cancelled').at(-1));
+  assert.equal(c.args.p_station, sh.station_id, 'closes at the station the shift is at');
 });
 
 if (process.env.SHOTS) {
