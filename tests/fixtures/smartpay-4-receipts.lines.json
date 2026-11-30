@@ -1,0 +1,35 @@
+[
+ [
+  "$100.00",
+  "PURCHASE",
+  "AUD $100.00",
+  "TOTAL",
+  "TXN REF:000659",
+  "APPROVED",
+  "DUPLICATE COPY",
+  "Thank you"
+ ],
+ [
+  "PURCHASE $60.00",
+  "TOTAL AUD $60.00",
+  "TXN REF: 000662",
+  "APPROVED",
+  "CUSTOMER COPY",
+  "Thank you"
+ ],
+ [
+  "PURCHASE $35.00 PI",
+  "TOTAL AUD $35.00",
+  "TXN REF:000663",
+  "APPROVED",
+  "CUSTOMER COPY",
+  "Thank you"
+ ],
+ [
+  "PURCHASE $35.00",
+  "TOTAL AUD $35.00",
+  "TXN REF:000665",
+  "APPROVED",
+  "MERCHANT COPY"
+ ]
+]

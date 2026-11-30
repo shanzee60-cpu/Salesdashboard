@@ -12,11 +12,11 @@ const ROOT = fileURLToPath(new URL('../../dist/web/', import.meta.url));
 const MOCK = readFileSync(fileURLToPath(new URL('./mock-supabase.js', import.meta.url)));
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.webmanifest': 'application/manifest+json', '.svg': 'image/svg+xml', '.png': 'image/png' };
 // Serve with the production headers (from /vercel.json) so CSP problems fail here, not in production.
-const PROD_HEADERS = Object.fromEntries(JSON.parse(readFileSync(fileURLToPath(new URL('../../vercel.json', import.meta.url)), 'utf8'))
-  .headers.find((h) => h.source === '/(.*)').headers.map((h) => [h.key, h.value]));
+const RULES = JSON.parse(readFileSync(fileURLToPath(new URL('../../vercel.json', import.meta.url)), 'utf8')).headers;
+const headersFor = (p) => Object.assign({}, ...RULES.filter((r) => new RegExp(`^${r.source}$`).test(p)).map((r) => Object.fromEntries(r.headers.map((h) => [h.key, h.value]))));
 const server = createServer((req, res) => {
   const p = new URL(req.url, 'http://x').pathname;
-  try { const body = readFileSync(join(ROOT, p === '/' ? 'index.html' : p)); res.writeHead(200, { ...PROD_HEADERS, 'content-type': TYPES[extname(p)] || 'text/html' }).end(body); }
+  try { const body = readFileSync(join(ROOT, p === '/' ? 'index.html' : p)); res.writeHead(200, { ...headersFor(p), 'content-type': TYPES[extname(p)] || 'text/html' }).end(body); }
   catch { res.writeHead(404).end(); }
 }).listen(0);
 await new Promise((r) => server.on('listening', r));
@@ -31,6 +31,12 @@ await page.route('https://cdn.jsdelivr.net/npm/@supabase/**', (r) => r.fulfill({
 await page.route('https://photon.komoot.io/**', (r) => r.fulfill({ contentType: 'application/json', body: JSON.stringify({ features: [
   { geometry: { coordinates: [150.8634736, -33.6780831] }, properties: { name: '7-Eleven', district: 'Riverstone', city: 'Sydney', state: 'New South Wales', street: 'Garfield Road East', osm_key: 'amenity', osm_value: 'fuel' } },
   { geometry: { coordinates: [150.8667611, -33.6762058] }, properties: { name: 'Riverstone Petroleum', district: 'Riverstone', state: 'New South Wales', street: 'Piccadilly Street' } }] }) }));
+// Stand-in for the PaddleOCR worker: the first photo reads as two receipts (one per strip), later photos fail
+// so the backup reader path is exercised too.
+await page.route('**/js/ocr-worker.js', (r) => r.fulfill({ contentType: 'text/javascript', body: `let n = 0; self.onmessage = (e) => { n++;
+  if (n > 1) return self.postMessage({ id: e.data.id, error: 'stub: unavailable' });
+  self.postMessage({ id: e.data.id, lines: [['SMARTPAY', 'PURCHASE $25.00', 'TOTAL AUD $25.00', 'APPROVED', 'TXN REF: 001001', 'CUSTOMER COPY'],
+    ['PURCHASE $50.00', 'SURCHARGE $0.75', 'TOTAL AUD $50.75', 'APPROVED', 'TXN REF: 001002', 'CUSTOMER COPY']].slice(0, Math.max(2, e.data.images.length)) }); };` }));
 await page.route('https://cdn.jsdelivr.net/npm/tesseract.js**', (r) => r.fulfill({ body: '', contentType: 'text/javascript' }));
 const errors = [];
 page.on('pageerror', (e) => errors.push(e.message));
@@ -256,14 +262,12 @@ await step('delete a shift, start again, and close with day totals using the cou
   await page.fill('.counter-val[data-code=MF]', '2');
   // a receipt photo: the amount couldn't be read (no OCR here), so it waits for a check, then counts
   const jpeg = Buffer.from('/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AKp//2Q==', 'base64');
-  // 1) one photo of all receipts, read on the server (Claude) and adding up -> added automatically
-  await page.evaluate(() => { window.__mock.serverReader = () => ({ multi: true, source: 'claude', kind: 'transaction', uncertain: false, amount_cents: 7575, notes: [],
-    receipts: [{ amount_cents: 2500, approved: true, declined: false, clear: true, txn_ref: '1001' }, { amount_cents: 5075, approved: true, declined: false, clear: true, txn_ref: '1002' }] }); });
+  // 1) one photo of all receipts, read on the phone (PaddleOCR) and adding up -> added automatically
   await page.setInputFiles('#eodReceipts', { name: 'all-receipts.jpg', mimeType: 'image/jpeg', buffer: Buffer.concat([jpeg, Buffer.from([1])]) });
   await page.locator('#cardTotal').getByText('$75.75').waitFor({ timeout: 15000 });
   await page.locator('.cardbox').getByText(/2 receipts in one photo/).waitFor();
-  // 1b) server reader unavailable -> on-device reader; its amounts always wait for a check
-  await page.evaluate(() => { window.__mock.serverReader = null; window.Tesseract = { createWorker: async () => ({ setParameters: async () => {}, terminate: async () => {},
+  // 1b) PaddleOCR unavailable -> backup reader; its amounts always wait for a check
+  await page.evaluate(() => { window.Tesseract = { createWorker: async () => ({ setParameters: async () => {}, terminate: async () => {},
     recognize: async () => ({ data: { confidence: 70, text: 'SMARTPAY\nPURCHASE $40.00\nTOTAL AUD $40.00\nAPPROVED\nCUSTOMER COPY\nPURCHASE $20.00\nTOTAL AUD $20.00\nAPPROVED\nTHANK YOU' } }) }) }; });
   await page.setInputFiles('#eodReceipts', { name: 'more.jpg', mimeType: 'image/jpeg', buffer: Buffer.concat([jpeg, Buffer.from([2])]) });
   await page.locator('.cardbox form.receipt.multi').waitFor({ timeout: 15000 });
@@ -286,7 +290,7 @@ await step('delete a shift, start again, and close with day totals using the cou
   await page.getByRole('heading', { name: 'Day summary' }).waitFor();
   const c = (await calls('end_of_day')).at(-1);
   assert.deepEqual(c.args.p_units, { WW: 3, MF: 2 });
-  assert.equal(c.args.p_card_cents, 19575, 'card total = all confirmed receipts (75.75 read on the server + 60 checked + 60 typed)');
+  assert.equal(c.args.p_card_cents, 19575, 'card total = all confirmed receipts (75.75 read on the phone + 60 checked + 60 typed)');
   const sh = await page.evaluate(() => window.__mock.db.shifts.filter((x) => x.status !== 'cancelled').at(-1));
   assert.equal(c.args.p_station, sh.station_id, 'closes at the station the shift is at');
 });

@@ -146,7 +146,14 @@ export function parseReceiptsPhoto({ text = '', blocks = null } = {}) {
   const fresh = () => ({ lines: [], total: [], keyed: [], extra: [], approved: false, declined: false, refund: false, ref: null });
   let cur = fresh();
   const close = () => { if (cur.keyed.length || cur.total.length) units.push(cur); cur = fresh(); };
-  for (const g of groups) {
+  for (const g0 of groups) {
+    // PaddleOCR sometimes splits "PURCHASE" and "$100.00" onto separate lines: join them back
+    const g = [];
+    for (const line of g0) {
+      const prev = g[g.length - 1];
+      if (prev && /^(AUD\s*)?\$?\s?\d[\d,]*[.,]\d{2}$/i.test(line) && KEYED.test(prev) && !amountsIn(prev).length) g[g.length - 1] = `${prev} ${line}`;
+      else g.push(line);
+    }
     for (const line of g) {
       const amts = amountsIn(line);
       const keyedLine = amts.length && KEYED.test(line) && !SKIP.test(line);
@@ -215,14 +222,34 @@ async function receiptCrops(file) {
   const sx = bmp.width / W; const out = [];
   for (const [a, b] of ranges) {
     const left = Math.max(0, Math.round((a - 4) * sx)); const width = Math.min(bmp.width - left, Math.round((b - a + 8) * sx));
-    const top = ranges.length > 1 ? Math.round(bmp.height * 0.15) : 0; const height = bmp.height - top;
-    const scale = Math.min(2.5, 1400 / width);
+    const top = 0; const height = bmp.height;
+    const scale = Math.min(1, 1600 / Math.max(width, height));
     const c = document.createElement('canvas'); c.width = Math.round(width * scale); c.height = Math.round(height * scale);
-    const ctx = c.getContext('2d'); ctx.filter = 'grayscale(1) contrast(1.4)';
-    ctx.drawImage(bmp, left, top, width, height, 0, 0, c.width, c.height);
-    out.push(await new Promise((res) => c.toBlob(res, 'image/png')));
+    c.getContext('2d', { willReadFrequently: true }).drawImage(bmp, left, top, width, height, 0, 0, c.width, c.height);
+    out.push(c);
   }
   return out;
+}
+
+const toBlob = (canvas) => { const c = document.createElement('canvas'); c.width = canvas.width * 2; c.height = canvas.height * 2;
+  const ctx = c.getContext('2d'); ctx.filter = 'grayscale(1) contrast(1.4)'; ctx.drawImage(canvas, 0, 0, c.width, c.height);
+  return new Promise((res) => c.toBlob(res, 'image/png')); };
+
+/**
+ * Free, on-device reading: PaddleOCR on each receipt strip (accurate on dot-printed receipts).
+ * Resolves null if PaddleOCR can't load, so the caller can fall back.
+ */
+export async function readReceiptPaddle(file) {
+  try {
+    const { paddleRead } = await import('./paddle.js');
+    const crops = await receiptCrops(file);
+    const blocks = await paddleRead(crops);
+    const text = blocks.map((b) => b.join('\n')).join('\n\n');
+    const multi = parseReceiptsPhoto({ text, blocks });
+    const single = parseReceiptText(text);
+    const extraction = multi.receipts.length <= 1 && (single.kind === 'settlement' || !multi.receipts.length) ? single : { ...multi, source: 'paddle' };
+    return { text, confidence: null, extraction };
+  } catch { return null; }
 }
 
 /**
@@ -237,7 +264,7 @@ export async function readReceipt(blob, { timeoutMs = 90000 } = {}) {
       worker = await T.createWorker('eng');
       await worker.setParameters({ tessedit_pageseg_mode: '4', preserve_interword_spaces: '1' });
       // one strip per receipt, so lines from neighbouring receipts are never mixed
-      const crops = await receiptCrops(blob).catch(() => [blob]);
+      const crops = await receiptCrops(blob).then((cs) => Promise.all(cs.map(toBlob))).catch(() => [blob]);
       const texts = []; let conf = 0;
       for (const crop of crops) { const r = await worker.recognize(crop); texts.push(r.data.text || ''); conf += r.data.confidence || 0; }
       return { texts, confidence: conf / crops.length };

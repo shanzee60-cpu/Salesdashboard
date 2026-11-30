@@ -1,9 +1,9 @@
 import { supabase, rpc, select, write, flushOutbox, outboxItems, onOutboxChange, uuid,
   uploadReceipt, queueUpload, dropUpload, pendingUploads, signedUrl, signedUrls, uploadImage, uploadInvoicePdf,
-  storeReceiptPhoto, readReceiptsOnServer, registerReceipt } from './api.js';
+  storeReceiptPhoto, registerReceipt } from './api.js';
 import { money, moneyShort, signedMoney, parseMoney, todayKey, addDays, periodEnd, periodStart, dayLabel, longDate,
   invoiceDate, timeOf, esc, isoDow } from './util.js';
-import { sha256Hex, compressImage, readReceipt } from './receipts.js';
+import { sha256Hex, compressImage, readReceipt, readReceiptPaddle } from './receipts.js';
 import { invoicePdf } from './invoice-pdf.js';
 import { loadDays, summarise, insights, streak, worked } from './perf.js';
 import { ring, miniRing, areaChart, bars, heatmap, funnel, capsules, spark } from './charts.js';
@@ -798,13 +798,16 @@ async function handleReceiptFiles(files) {
         if (!e.offline) throw e;
         await queueUpload(item); row.textContent = `${file.name}: no signal, it will upload and wait for a check`; continue;
       }
-      row.textContent = 'Reading the receipts…';
-      let x = await readReceiptsOnServer(path);                       // Claude reads the photo on the server
-      let ocr = x ? { text: null, confidence: null, extraction: x } : null;
-      if (!x && S.ocr) {                                               // fallback: on-device reader, always checked by a person
-        row.textContent = 'Reading the receipts on this phone (slower)…';
-        ocr = await readReceipt(file);
-        if (ocr?.extraction?.multi) ocr.extraction.uncertain = true;
+      let ocr = null; let x = null;
+      if (S.ocr) {
+        // Free, on the phone: PaddleOCR reads each receipt strip. First use downloads the reader once (~25 MB).
+        row.textContent = 'Reading the receipts…';
+        ocr = await readReceiptPaddle(file);
+        if (!ocr) {                                                    // backup reader: its amounts always wait for a check
+          row.textContent = 'Reading the receipts (backup reader)…';
+          ocr = await readReceipt(file);
+          if (ocr?.extraction?.multi) ocr.extraction.uncertain = true;
+        }
         x = ocr?.extraction || null;
       }
       const res = await registerReceipt(item, path, ocr);

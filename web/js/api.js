@@ -143,15 +143,6 @@ export async function storeReceiptPhoto({ orgId, employeeId, shiftId, blob, sha2
   return path;
 }
 
-/** Ask the server to read the receipts in a stored photo (Claude). Resolves null when the reader isn't available. */
-export async function readReceiptsOnServer(path) {
-  try {
-    const { data, error } = await supabase.functions.invoke('read-receipts', { body: { path } });
-    if (error || !data?.extraction) return null;
-    return data.extraction;
-  } catch { return null; }
-}
-
 export async function registerReceipt({ shiftId, sha256 }, path, ocr) {
   return rpc('register_receipt', {
     p_shift: shiftId, p_storage_path: path, p_file_sha256: sha256,

@@ -115,3 +115,14 @@ test('finds four receipts laid side by side from the brightness profile', () => 
   const cols = receiptColumns(prof);
   assert.equal(cols.length, 4);
 });
+
+import { readFileSync } from 'node:fs';
+
+test('real photo of four Smartpay receipts (PaddleOCR lines per strip) totals $230.00', () => {
+  // lines PaddleOCR read from each receipt strip of a real photo ($100 + $60 + $35 + $35), personal details removed
+  const blocks = JSON.parse(readFileSync(new URL('./fixtures/smartpay-4-receipts.lines.json', import.meta.url), 'utf8'));
+  const r = parseReceiptsPhoto({ blocks });
+  assert.deepEqual(r.receipts.map((x) => x.amount_cents), [10000, 6000, 3500, 3500]);
+  assert.equal(r.amount_cents, 23000);
+  assert.equal(r.uncertain, false);
+});
