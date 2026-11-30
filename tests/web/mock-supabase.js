@@ -14,7 +14,7 @@ T.db = T.db || {
   product_prices: [{ product_id: WW, station_id: null, price_cents: 2500, effective_from: '2026-01-01', created_at: '2026-01-01' }, { product_id: MF, station_id: null, price_cents: 1000, effective_from: '2026-01-01', created_at: '2026-01-01' }],
   commission_rules: [], stations: [{ id: ST, org_id: ORG, name: 'Shell Schofields', region: 'NSW', lat: -33.6965, lng: 150.8708, active: true }, { id: 'st-far', org_id: ORG, name: 'Pearl Energy Mackay', region: 'QLD', lat: -21.1478, lng: 149.1897, active: true }], employee_stations: [],
   shifts: [], sales: [], sale_lines: [], notifications: [], receipts: [], payments: [], cash_movements: [], submission_jobs: [],
-  reconciliation_snapshots: [], invoices: [], invoice_lines: [], invoice_profiles: [], weekly_adjustments: [], correction_requests: [], form_configs: [], audit_log: [],
+  reconciliation_snapshots: [], interactions: [], invoices: [], invoice_lines: [], invoice_profiles: [], weekly_adjustments: [], correction_requests: [], form_configs: [], audit_log: [],
 };
 const db = T.db;
 const id = () => crypto.randomUUID();
@@ -38,6 +38,10 @@ function recon(shiftId) {
 }
 
 const RPC = {
+  log_interaction: (a) => { const e = db.interactions.find((x) => x.client_id === a.p_client_id); if (e) return e.id;
+    const it = { id: id(), shift_id: a.p_shift, employee_id: ME, kind: a.p_kind, client_id: a.p_client_id, created_at: new Date().toISOString(), voided_at: null }; db.interactions.push(it); return it.id; },
+  undo_interaction: (a) => { db.interactions.find((x) => x.id === a.p_id).voided_at = new Date().toISOString(); },
+  set_my_targets: (a) => { Object.assign(db.employees[0], { target_day: a.p_day, target_week: a.p_week, target_month: a.p_month }); },
   add_station: (a) => { const s = { id: id(), org_id: ORG, name: a.p_name, region: a.p_region, address: a.p_address, lat: a.p_lat, lng: a.p_lng, active: true }; db.stations.push(s); return s.id; },
   start_shift: (a) => { const s = { id: id(), org_id: ORG, employee_id: ME, station_id: a.p_station, business_date: today, status: 'open', entry_mode: null,
     opened_at: new Date().toISOString(), closed_at: null, opening_float_cents: a.p_opening_float_cents || 0, closing_cash_count_cents: null, notes: null }; db.shifts.push(s); return s.id; },

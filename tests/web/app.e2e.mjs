@@ -79,11 +79,12 @@ await step('start shift with station and float', async () => {
   assert.equal(c.args.p_station, 'st-1');
 });
 await step('a cash sale takes three taps and sends exact cents', async () => {
-  // Quick sale is part of Home now (no separate Sell tab)
+  // Selling lives on the Log tab (centre of the navigation)
   assert.equal(await page.locator('a[data-route=sell]').count(), 0);
+  await page.click('a[data-route=log]');
   await page.locator('#sellArea').getByRole('button', { name: /Record sale/ }).waitFor();
-  await page.locator('.tile-main').first().click(); // WakaWax +1
-  await page.locator('.tile-main').first().click(); // +1 = 2
+  await page.locator('.pr-name').first().click(); // WakaWax +1
+  await page.locator('.pr-name').first().click(); // +1 = 2
   await page.getByRole('button', { name: /Record sale \$50\.00/ }).click();
   await page.locator('#toast').getByText('Sale saved').waitFor();
   const [c] = await calls('record_sale');
@@ -93,8 +94,8 @@ await step('a cash sale takes three taps and sends exact cents', async () => {
   assert.match(c.args.p_client_id, /^[0-9a-f-]{36}$/);
 });
 await step('split payment sends card and cash parts that add to the total', async () => {
-  await page.locator('.tile').nth(0).locator('[data-action=add]').last().click();
-  await page.locator('.tile').nth(1).locator('[data-action=add]').last().click();
+  await page.locator('.product-row').nth(0).locator('[data-action=add]').last().click();
+  await page.locator('.product-row').nth(1).locator('[data-action=add]').last().click();
   await page.getByRole('radio', { name: 'Split' }).click();
   await page.fill('#splitCard', '20');
   await page.getByText('Cash part: $15.00').waitFor();
@@ -105,7 +106,7 @@ await step('split payment sends card and cash parts that add to the total', asyn
   assert.equal(c.args.p_cash_cents, 1500);
 });
 await step('custom quantity for a bulk sale', async () => {
-  await page.locator('.tile').nth(0).locator('.qty').click();
+  await page.locator('.product-row').nth(0).locator('.qty').click();
   await page.fill('#askInput', '12');
   await page.click('#askOk');
   await page.getByRole('button', { name: /Record sale \$300\.00/ }).waitFor();
@@ -121,10 +122,22 @@ await step('undo asks for a reason and voids the sale', async () => {
   const [c] = await calls('void_sale');
   assert.equal(c.args.p_reason, 'tapped twice');
 });
+await step('log approaches and demos with one tap each; undo removes one', async () => {
+  await page.click('[data-action=log-int][data-kind=approach]');
+  await page.click('[data-action=log-int][data-kind=approach]');
+  await page.click('[data-action=log-int][data-kind=demo]');
+  await page.waitForFunction(() => document.querySelector('#cntApproach').textContent === '2');
+  const calls2 = await calls('log_interaction');
+  assert.equal(calls2.length, 3);
+  assert.deepEqual(calls2.map((c) => c.args.p_kind), ['approach', 'approach', 'demo']);
+  assert.notEqual(calls2[0].args.p_client_id, calls2[1].args.p_client_id, 'each tap has its own id');
+  await page.locator('[data-action=undo-int]').first().click();
+  await page.waitForFunction(() => window.__mock.calls.some((c) => c.fn === 'undo_interaction'));
+});
 await step('offline sale is kept on the phone and replayed once when back online', async () => {
   await page.evaluate(() => { window.__mock.offline = true; });
   await ctx.setOffline(true);
-  await page.locator('.tile-main').nth(1).click();
+  await page.locator('.pr-name').nth(1).click();
   await page.getByRole('radio', { name: 'Cash' }).click();
   await page.getByRole('button', { name: /Record sale \$10\.00/ }).click();
   await page.getByText('Not synced').waitFor();
@@ -162,14 +175,14 @@ await step('end of day: confirm where, enter card and cash, close; recorded sale
   await noHScroll();
 });
 await step('history lists days with no record and offers day off', async () => {
-  await page.click('a[data-route=history]');
+  await page.goto(page.url().split('#')[0] + '#history');
   await page.getByRole('heading', { name: 'Days with no record' }).waitFor();
   await page.locator('[data-action=mark-off]').first().click();
   await page.click('#askOk');
   await page.waitForFunction(() => window.__mock.calls.some((c) => c.fn === 'mark_day_off'));
 });
 await step('invoices page builds a draft and shows the incentive requirement', async () => {
-  await page.click('a[data-route=invoices]');
+  await page.goto(page.url().split('#')[0] + '#invoices');
   await page.getByRole('button', { name: 'Build draft' }).click();
   await page.getByText(/Enter this week's incentive/).first().waitFor();
 });
@@ -183,7 +196,7 @@ await step('imported invoice from months ago is in the week list and shows bottl
       { id: 'l3', invoice_id: 'inv-old', position: 3, item: 'Extras', qty: 1, rate_cents: 7500, amount_cents: 7500, kind: 'extras' });
   });
   await page.goto(page.url().split('#')[0] + '#home');
-  await page.click('a[data-route=invoices]');
+  await page.goto(page.url().split('#')[0] + '#invoices');
   await page.locator('#weekPick option[value="2026-03-09"]').waitFor({ state: 'attached' });
   assert.ok(await page.locator('#weekPick option').count() > 10, 'more than 10 weeks listed');
   await page.selectOption('#weekPick', '2026-03-09');
@@ -261,6 +274,23 @@ await step('at a servo that is not saved yet, the map finds it, selects it and s
   const [st] = await calls('start_shift');
   const saved = await page.evaluate(() => window.__mock.db.stations.find((x) => x.name === '7-Eleven Riverstone').id);
   assert.equal(st.args.p_station, saved);
+});
+
+await step('targets, analytics, insights and profile render from recorded data', async () => {
+  await page.goto(page.url().split('#')[0] + '#analytics');
+  await page.getByRole('heading', { name: 'Analytics' }).waitFor();
+  await page.getByRole('radio', { name: 'Goals' }).click();
+  await page.getByRole('button', { name: /Set targets|Edit/ }).first().click();
+  await page.fill('#tgForm input[name=day]', '40');
+  await page.getByRole('button', { name: 'Save targets' }).click();
+  await page.waitForFunction(() => window.__mock.calls.some((c) => c.fn === 'set_my_targets' && c.args.p_day === 40));
+  await page.getByRole('radio', { name: 'Locations' }).click(); await page.locator('.loc-card, .card').first().waitFor();
+  await page.getByRole('radio', { name: 'Overview' }).click();
+  for (const r of ['Month', '90 days', 'Year', 'Week']) { await page.getByRole('radio', { name: r }).click(); await page.waitForTimeout(150); }
+  await page.goto(page.url().split('#')[0] + '#insights'); await page.getByRole('heading', { name: 'Briefing' }).waitFor();
+  await page.goto(page.url().split('#')[0] + '#profile'); await page.getByRole('link', { name: /Invoices/ }).waitFor();
+  await page.goto(page.url().split('#')[0] + '#home'); await page.locator('.ring').first().waitFor();
+  await noHScroll();
 });
 
 if (process.env.SHOTS) {

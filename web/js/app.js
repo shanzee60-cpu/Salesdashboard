@@ -1,15 +1,17 @@
 import { supabase, rpc, select, write, flushOutbox, outboxItems, onOutboxChange, uuid,
   uploadReceipt, queueUpload, dropUpload, pendingUploads, signedUrl, signedUrls, uploadImage, uploadInvoicePdf } from './api.js';
 import { money, moneyShort, signedMoney, parseMoney, todayKey, addDays, periodEnd, periodStart, dayLabel, longDate,
-  invoiceDate, timeOf, esc } from './util.js';
+  invoiceDate, timeOf, esc, isoDow } from './util.js';
 import { sha256Hex, compressImage, readReceipt } from './receipts.js';
 import { invoicePdf } from './invoice-pdf.js';
+import { loadDays, summarise, insights, streak, worked } from './perf.js';
+import { ring, miniRing, areaChart, bars, heatmap, funnel, capsules, spark } from './charts.js';
 
 const $ = (s, el = document) => el.querySelector(s);
 const view = $('#view');
 
 const S = {
-  user: null, me: null, org: null, products: [], prices: [], stations: [], myStations: [],
+  user: null, me: null, org: null, products: [], prices: [], stations: [], myStations: [], inter: [],
   shift: null, sales: [], recon: null, notifications: [], cart: {}, pay: 'cash', splitCard: '',
   mode: 'sale', ocr: true,
 };
@@ -101,7 +103,8 @@ async function loadShift() {
     const lines = ids.length ? await select('sale_lines', (q) => q.in('sale_id', ids)) : [];
     S.sales = sales.map((s) => ({ ...s, lines: lines.filter((l) => l.sale_id === s.id) }));
     S.recon = recon;
-  } else { S.sales = []; S.recon = null; }
+    S.inter = await select('interactions', (q) => q.eq('shift_id', S.shift.id).is('voided_at', null).order('created_at', { ascending: false })).catch(() => []);
+  } else { S.sales = []; S.recon = null; S.inter = []; }
 }
 
 async function loadNotifications() {
@@ -112,9 +115,8 @@ async function loadNotifications() {
 
 // ---------------------------------------------------------------- shell
 function setNav(route) {
-  const r = ['sell', 'close'].includes(route) ? 'home' : route === 'admin' ? 'settings' : route;
+  const r = { sell: 'log', close: 'home', invoices: 'profile', history: 'profile', receipts: 'profile', settings: 'profile', team: 'profile', admin: 'profile' }[route] || route;
   document.querySelectorAll('.tabbar a').forEach((a) => a.setAttribute('aria-current', a.dataset.route === r ? 'page' : 'false'));
-  $('#teamTab').hidden = !isManager();
   requestAnimationFrame(moveLens);
 }
 /** Slide the glass lens under the current tab. */
@@ -405,64 +407,192 @@ async function addStationSheet() {
 
 function kpi(label, value, sub = '') { return `<div class="kpi"><span class="kpi-label">${label}</span><strong class="kpi-value">${value}</strong>${sub ? `<span class="kpi-sub">${sub}</span>` : ''}</div>`; }
 
-async function renderHome() {
-  const r = S.recon; const sh = S.shift;
-  const weekEnd = periodEnd(todayKey(), S.org.week_start_dow, S.org.week_length_days);
-  const week = await rpc('dashboard_summary', { p_from: periodStart(weekEnd, S.org.week_start_dow), p_to: todayKey(), p_employee: S.me.id }).catch(() => null);
-  let shiftCard;
-  if (!sh) {
-    shiftCard = `<section class="card hero-card">
-      <h2>Start today's shift</h2><p class="muted">${longDate(todayKey())}</p>
+// ---------------------------------------------------------------- icons (one stroke family, 24px grid)
+const ICON = {
+  home: '<svg viewBox="0 0 24 24"><path d="M4 10.5 12 4l8 6.5V19a1 1 0 0 1-1 1h-4.5v-5.5h-5V20H5a1 1 0 0 1-1-1z"/></svg>',
+  chart: '<svg viewBox="0 0 24 24"><path d="M5 20V11M12 20V5M19 20v-6"/></svg>',
+  plus: '<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>',
+  spark: '<svg viewBox="0 0 24 24"><path d="M12 3.5c.6 4.3 2.2 5.9 6.5 6.5-4.3.6-5.9 2.2-6.5 6.5-.6-4.3-2.2-5.9-6.5-6.5 4.3-.6 5.9-2.2 6.5-6.5Z"/><path d="M18.5 16.5c.2 1.4.8 2 2.2 2.2-1.4.2-2 .8-2.2 2.2-.2-1.4-.8-2-2.2-2.2 1.4-.2 2-.8 2.2-2.2Z"/></svg>',
+  user: '<svg viewBox="0 0 24 24"><circle cx="12" cy="8.5" r="3.5"/><path d="M5 20c.8-3.4 3.6-5.2 7-5.2s6.2 1.8 7 5.2"/></svg>',
+  doc: '<svg viewBox="0 0 24 24"><path d="M7 3.5h7l4 4V20a.5.5 0 0 1-.5.5h-10A.5.5 0 0 1 7 20z"/><path d="M14 3.5V8h4M10 12.5h5M10 16h5"/></svg>',
+  clock: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 8v4.5l3 1.8"/></svg>',
+  receipt: '<svg viewBox="0 0 24 24"><path d="M6.5 3.5h11V20l-2.75-1.6L12 20l-2.75-1.6L6.5 20z"/><path d="M9.5 8.5h5M9.5 12h5"/></svg>',
+  team: '<svg viewBox="0 0 24 24"><circle cx="9" cy="9" r="3"/><path d="M3.5 19c.6-2.8 2.8-4.3 5.5-4.3s4.9 1.5 5.5 4.3"/><path d="M15.5 6.2a3 3 0 1 1 0 5.6M17.5 14.9c1.6.6 2.7 2 3 4.1"/></svg>',
+  gear: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 3.5v2M12 18.5v2M3.5 12h2M18.5 12h2M6 6l1.4 1.4M16.6 16.6 18 18M6 18l1.4-1.4M16.6 7.4 18 6"/></svg>',
+  target: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="4"/><circle cx="12" cy="12" r=".8"/></svg>',
+  pin: '<svg viewBox="0 0 24 24"><path d="M12 20.5s6-5.3 6-10.2A6 6 0 0 0 6 10.3c0 4.9 6 10.2 6 10.2Z"/><circle cx="12" cy="10.3" r="2.2"/></svg>',
+  out: '<svg viewBox="0 0 24 24"><path d="M14 4.5h4.5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1H14M10 8l-4 4 4 4M6 12h9"/></svg>',
+  arrow: '<svg viewBox="0 0 24 24"><path d="M7 17 17 7M9 7h8v8"/></svg>',
+  card: '<svg viewBox="0 0 24 24"><rect x="3.5" y="6" width="17" height="12" rx="2"/><path d="M3.5 10h17"/></svg>',
+};
+const icon = (n) => `<span class="icon" aria-hidden="true">${ICON[n]}</span>`;
+const targets = () => ({ day: S.me?.target_day || null, week: S.me?.target_week || null, month: S.me?.target_month || null });
+const DOW = ['M', 'T', 'W', 'T', 'F', 'S', 'S'];
+const hourName = (h) => `${((h + 11) % 12) + 1}${h < 12 ? 'am' : 'pm'}`;
+const greeting = () => { const h = Number(new Intl.DateTimeFormat('en-AU', { timeZone: 'Australia/Sydney', hour: 'numeric', hourCycle: 'h23' }).format(new Date())); return h < 12 ? 'Good morning' : h < 17 ? 'Good afternoon' : 'Good evening'; };
+const pctTxt = (x) => `${Math.round(x * 100)}%`;
+function delta(cur, base, unit = '') {
+  if (base == null || !Number.isFinite(base) || base === 0) return '';
+  const d = (cur - base) / base; if (Math.abs(d) < 0.005) return '<span class="delta">level</span>';
+  return `<span class="delta ${d > 0 ? 'up' : 'down'}">${d > 0 ? '+' : '−'}${Math.round(Math.abs(d) * 100)}%${unit}</span>`;
+}
+async function loadRecentDays(daysBack = 70) {
+  const live = S.shift?.status === 'open' && S.recon ? { ...S.recon, shift_id: S.shift.id } : null;
+  S.days = await loadDays({ employeeId: S.me.id, from: addDays(todayKey(), -daysBack), to: todayKey(), products: S.products, live });
+  return S.days;
+}
+
+// ---------------------------------------------------------------- HOME (performance cockpit)
+async function renderHome(selDate) {
+  const today = todayKey();
+  if (selDate) S.homeDay = selDate;
+  if (!S.homeDay || S.homeDay > today) S.homeDay = today;
+  const sel = S.homeDay; const isToday = sel === today;
+  const days = await loadRecentDays();
+  const T = targets();
+  const d = days.get(sel) || null;
+  const sh = isToday ? S.shift : d?.shift || null;
+  const recent = [...days.values()].filter((x) => worked(x) && x.date < today && x.date >= addDays(today, -30));
+  const avg = summarise(recent);
+  const ringMax = T.day || null;
+  const bottles = d ? d.bottles : 0;
+  const wkStart = periodStart(periodEnd(today, S.org.week_start_dow, S.org.week_length_days), S.org.week_start_dow);
+  const weekDays = Array.from({ length: 7 }, (_, i) => addDays(wkStart, i));
+  const scale = T.day || Math.max(1, ...[...days.values()].map((x) => x.bottles));
+  const st = S.stations.find((s) => s.id === (sh?.station_id || d?.station_id));
+  const first = (S.me.full_name || '').split(' ')[0];
+  const str = streak(days, today);
+
+  // hero ring
+  const ringPct = ringMax ? bottles / ringMax : (avg.perDay ? bottles / (avg.perDay * 1.25) : 0);
+  const ringVal = ringMax ? `${bottles}<small>/${ringMax}</small>` : String(bottles);
+  const ringSub = ringMax ? (bottles >= ringMax ? `Target reached · +${bottles - ringMax}` : `${pctTxt(bottles / ringMax)} of daily target`) : (avg.days ? `${avg.perDay.toFixed(1)} is your daily average` : 'bottles sold');
+  const revenue = d ? (d.taken ?? d.value) : 0;
+  const ringFoot = `<span class="ring-sub faint">${moneyShort(revenue)} ${d?.taken != null ? 'taken' : 'in product value'}</span>`;
+  let heroBody = '';
+  if (isToday && !sh) {
+    heroBody = `<h2 class="sr">Start today's shift</h2>
       <form id="startForm" class="stack">
-        <label class="field">Petrol station<select name="station" required>
+        <label class="field">Servo<select name="station" required>
           ${S.myStations.length ? stationOptions(S.myStations, lastStation()) : '<option value="">No stations set up yet</option>'}
         </select></label>
         <p id="geoNote" class="geo-note" aria-live="polite"></p>
-        <button type="button" class="link add-servo" data-action="add-station">+ Servo not listed? Add it</button>
-        <label class="field">Cash float at start<input name="float" inputmode="decimal" placeholder="0.00" autocomplete="off" value="${esc(lastFloat())}"></label>
-        <button class="btn btn-primary btn-lg">Start shift</button>
+        <div class="row-2"><label class="field">Float<input name="float" inputmode="decimal" placeholder="0.00" autocomplete="off" value="${esc(lastFloat())}"></label>
+          <div style="display:grid;align-items:end"><button class="btn btn-primary btn-lg">Start shift</button></div></div>
       </form>
-      <button class="link" data-action="day-off">Not working today? Mark a day off</button>
-    </section>`;
-  } else if (sh.status === 'day_off') {
-    shiftCard = `<section class="card"><h2>Day off</h2><p class="muted">${longDate(sh.business_date)} is marked as a day off.</p>
-      <button class="btn btn-ghost" data-action="delete-shift" data-id="${sh.id}" data-what="day off">Working after all? Undo day off</button></section>`;
-  } else if (sh.status === 'closed') {
-    shiftCard = `<section class="card"><div class="row-between"><h2>Shift closed</h2><span class="chip good">Closed ${sh.closed_at ? timeOf(sh.closed_at) : ''}</span></div>
-      ${reconSummary(r)}<a class="btn btn-lg" href="#close">Paperwork &amp; details</a></section>`;
+      <div class="row-between"><button type="button" class="link add-servo" data-action="add-station">Servo not listed?</button><button class="link" data-action="day-off">Day off today</button></div>`;
+  } else if (sh?.status === 'day_off') {
+    heroBody = `<p class="target-set">Day off</p>${isToday ? `<button class="btn" data-action="delete-shift" data-id="${sh.id}" data-what="day off">Working after all? Undo day off</button>` : ''}`;
+  } else if (sh) {
+    heroBody = `<div class="hero-meta">
+        <div class="meta"><span>${sh.status === 'open' ? 'Started' : 'Worked'}</span><strong>${sh.legacy ? longDate(sel).slice(0, 10) : timeOf(sh.opened_at)}${sh.status === 'closed' && !sh.legacy && sh.closed_at ? ` – ${timeOf(sh.closed_at)}` : ''}</strong></div>
+        <a class="meta-link" href="#${sh.status === 'open' ? 'close' : 'history'}" aria-label="Details">${ICON.arrow}</a>
+        <div class="meta right"><span>Servo</span><strong>${esc(st?.name || (sh.legacy ? 'Imported day' : 'Not set'))}</strong></div>
+      </div>
+      ${sh.status === 'open' ? `<a class="btn btn-primary btn-xl" href="#close">End of day</a>
+        <button class="link" style="justify-self:center" data-action="delete-shift" data-id="${sh.id}" data-what="shift">Started by mistake? Delete this shift</button>`
+        : sh.status === 'closed' && isToday ? '<a class="btn btn-xl" href="#close">Day summary &amp; paperwork</a>' : ''}`;
   } else {
-    const st = S.stations.find((s) => s.id === sh.station_id);
-    shiftCard = `<section class="card hero-card">
-      <div class="row-between"><h2>On shift</h2><span class="chip good">Since ${timeOf(sh.opened_at)}</span></div>
-      <p class="muted">${esc(st?.name || 'No station')}</p>
-      <div class="kpis" id="shiftStats">${shiftStatsHtml()}</div>
-      <a class="btn btn-primary btn-lg" href="#close">End of day</a>
-      <button class="link" data-action="delete-shift" data-id="${sh.id}" data-what="shift">Started by mistake? Delete this shift</button>
-    </section>`;
+    heroBody = '<p class="target-set">No record for this day</p>';
   }
-  const notes = S.notifications.map((n) => `<li class="notif"><div><strong>${esc(n.title)}</strong>${n.body ? `<span class="muted">${esc(n.body)}</span>` : ''}</div>
+  if (!T.day && !(isToday && !sh)) heroBody += '<button class="link" style="justify-self:center" data-action="set-targets">Set a daily target</button>';
+
+  // metrics
+  const m = d && worked(d) ? d : null;
+  const conv = m && m.approaches ? (m.sales ?? 0) / m.approaches : null;
+  const perHour = m?.hours ? m.bottles / m.hours : null;
+  const metrics = `<div class="metrics">
+    <div class="metric lead"><span class="m-label">Revenue</span><strong class="m-value">${m ? moneyShort(revenue) : '—'}</strong>
+      <span class="m-sub">${m && avg.takenDays ? `${delta(revenue, avg.taken / avg.takenDays)} vs 30-day avg` : m?.taken == null && m ? 'product value, before card & cash' : 'no sales yet'}</span>
+      <span class="m-sub faint">${m ? `Commission ${money(m.commission)}${m.extras ? ` · extras ${signedMoney(m.extras)}` : ''}` : ''}</span></div>
+    <div class="metric"><span class="m-label">Sales</span>${m && m.sales !== null ? `<strong class="m-value">${m.sales}</strong><span class="m-sub">recorded one by one</span>` : `<strong class="m-value na">—</strong><span class="m-sub">${m ? 'entered as a day total' : 'none yet'}</span>`}</div>
+    <div class="metric"><span class="m-label">Conversion</span>${conv !== null ? `<strong class="m-value">${pctTxt(conv)}</strong><span class="m-sub">${m.sales} of ${m.approaches} approaches</span>` : '<strong class="m-value na">—</strong><span class="m-sub">log approaches to see it</span>'}</div>
+    <div class="metric span"><div style="display:grid;gap:4px"><span class="m-label">Bottles per hour</span><span class="m-sub">${perHour !== null ? `${m.hours.toFixed(1)} h on shift` : 'needs a shift timed in the app'}</span></div>
+      <strong class="m-value ${perHour === null ? 'na' : ''}">${perHour !== null ? perHour.toFixed(1) : '—'}</strong></div>
+  </div>`;
+
+  const top = insights({ days, today, targets: T, stationName: (id) => S.stations.find((s) => s.id === id)?.name || 'Unknown' })[0];
+  const notes = S.notifications.map((n) => `<li class="notif"><div><strong>${esc(n.title)}</strong>${n.body ? `<span class="muted small">${esc(n.body)}</span>` : ''}</div>
     <div class="notif-actions">${n.link ? `<a class="btn btn-sm" href="${esc(n.link)}">Open</a>` : ''}<button class="btn btn-sm btn-ghost" data-action="read-notif" data-id="${n.id}">Dismiss</button></div></li>`).join('');
-  const onShift = sh && sh.status === 'open';
+
   view.innerHTML = `
-    ${shiftCard}
-    ${onShift ? '<div class="section-title"><h2>Quick sale</h2></div><div id="sellArea" class="sell-area"></div>' : ''}
+    <div class="hello"><div><h1>${greeting()}, ${esc(first)}</h1><p>${isToday ? longDate(today) : `Viewing ${longDate(sel)}`}</p></div>
+      ${str >= 2 ? `<span class="chip good">${str}-day streak</span>` : ''}</div>
+    <nav class="week" aria-label="This week">${weekDays.map((k, i) => { const x = days.get(k); const p = x && worked(x) ? x.bottles / scale : 0;
+      return `<button class="wd ${k === sel ? 'sel' : ''} ${k === today ? 'today' : ''} ${k > today ? 'future' : ''}" data-action="home-day" data-date="${k}" aria-label="${longDate(k)}${x ? `, ${x.bottles} bottles` : ''}" ${k === sel ? 'aria-current="date"' : ''}>
+        <span>${DOW[i]}</span><span class="wd-ring">${miniRing(x?.status === 'day_off' ? 0 : p)}<span class="wd-num">${Number(k.slice(8))}</span></span></button>`; }).join('')}</nav>
+    <section class="card hero hero-card" aria-label="Today's progress">
+      ${ring({ pct: ringPct, label: ringMax ? 'Bottles vs target' : 'Bottles sold', value: ringVal, sub: ringSub, foot: ringFoot })}
+      ${!ringMax && bottles && avg.days ? '' : ''}
+      ${heroBody}
+    </section>
+    ${top && isToday ? `<a class="insight-hero ${top.tone}" href="#insights" style="text-decoration:none;color:inherit"><span class="ih-mark"></span><div><strong>${esc(top.title)}</strong><p>${esc(top.body)}</p></div></a>` : ''}
     ${notes ? `<section class="card"><h2>Needs attention</h2><ul class="list">${notes}</ul></section>` : ''}
-    ${week ? `<section class="card"><div class="row-between"><h2>This week</h2><span class="muted small">to ${dayLabel(weekEnd)}</span></div>
-      <div class="kpis">${kpi('Commission', money(week.totals.commission_cents), 'before incentive')}${kpi('Sales', money(week.totals.expected_cents))}
-      ${S.products.map((p) => kpi(esc(p.name), week.units?.[p.code] ?? 0)).join('')}${kpi('Over / short', signedMoney(week.totals.variance_cents))}</div></section>` : ''}`;
-  if (onShift) renderSell();
+    <section class="section"><div class="section-head"><h2>Performance</h2><span class="faint small">${isToday ? 'Today' : dayLabel(sel)}</span></div>${metrics}</section>
+    <section class="card"><div class="row-between"><h2>Activity by hour</h2>${m?.timed ? `<span class="faint small">bottles</span>` : ''}</div><div id="hourly"></div></section>
+    <section class="card"><div class="row-between"><h2>Sales funnel</h2><a class="link" href="#log">Log</a></div>
+      ${m && (m.approaches || m.demos) ? funnel([{ label: 'Approached', value: m.approaches }, { label: 'Demos', value: m.demos }, { label: 'Sales', value: m.sales ?? 0 }, { label: 'Bottles', value: m.bottles }])
+        : `<p class="muted small">Tap <strong>Approached</strong> and <strong>Demo</strong> on the Log tab as you work. Your funnel and conversion rate build from those taps.</p>`}</section>
+    <div class="shortcuts"><a class="shortcut" href="#invoices">${icon('doc')}<span>Invoices</span></a><a class="shortcut" href="#history">${icon('clock')}<span>History</span></a><a class="shortcut" href="#receipts">${icon('receipt')}<span>Receipts</span></a></div>`;
+
+  const hourly = $('#hourly');
+  if (m?.timed) {
+    const used = m.hourly.map((h, i) => ({ i, ...h })).filter((h) => h.bottles || h.approaches);
+    const from = Math.max(0, Math.min(8, used[0].i - 1)); const to = Math.min(23, Math.max(18, used.at(-1).i + 1));
+    const pts = []; for (let h = from; h <= to; h++) { const x = m.hourly[h]; pts.push({ x: hourName(h), y: x.bottles, showX: (h - from) % 3 === 0, tip: `<b>${x.bottles} bottle${x.bottles === 1 ? '' : 's'}</b><br>${hourName(h)}–${hourName(h + 1)}${x.approaches ? ` · ${x.approaches} approached` : ''}` }); }
+    areaChart(hourly, pts, { height: 140 });
+  } else {
+    hourly.innerHTML = `<p class="muted small">${m ? 'This day was entered as one total, so there is no hour-by-hour detail. Recording sales on the Log tab as they happen fills this in.' : 'Sales you record on the Log tab appear here hour by hour.'}</p>`;
+  }
   const f = $('#startForm');
   if (f) locateStations(f);
   if (f) f.onsubmit = async (e) => {
     e.preventDefault();
-    const btn = f.querySelector('button');
+    const btn = f.querySelector('button.btn-primary');
     const flt = f.float.value.trim() ? parseMoney(f.float.value) : 0;
     if (flt === null) return toast('Float must be an amount like 50 or 50.00', 'bad');
     busy(btn, true);
     try {
       if (f.station.value.startsWith('map:')) { const o = S.osmChoices[+f.station.value.slice(4)]; const sid = await saveMapServo(o); f.station.innerHTML = `<option value="${sid}" selected>${esc(o.name)}</option>`; }
-      try { localStorage.setItem('ww.lastStation', f.station.value); localStorage.setItem('ww.lastFloat', f.float.value.trim()); } catch { /* private mode */ } await rpc('start_shift', { p_station: f.station.value || null, p_opening_float_cents: flt }); await loadShift(); toast('Shift started. Tap End of day when you finish.', 'good'); route(); } catch (err) { fail(err); } finally { busy(btn, false); }
+      try { localStorage.setItem('ww.lastStation', f.station.value); localStorage.setItem('ww.lastFloat', f.float.value.trim()); } catch { /* private mode */ }
+      await rpc('start_shift', { p_station: f.station.value || null, p_opening_float_cents: flt }); await loadShift(); toast('Shift started. Log as you go; End of day when you finish.', 'good'); route();
+    } catch (err) { fail(err); } finally { busy(btn, false); }
   };
+}
+
+// ---------------------------------------------------------------- LOG (fast capture while working)
+async function renderLog() {
+  if (!S.shift || S.shift.status !== 'open') {
+    view.innerHTML = `<div class="hello"><div><h1>Log</h1><p>Record approaches, demos and sales as they happen.</p></div></div>
+      <section class="card feature"><h2>${S.shift?.status === 'closed' ? 'Today is closed' : 'No shift running'}</h2>
+      <p class="muted">${S.shift?.status === 'closed' ? 'Your shift is closed. Ask a manager to reopen it if something is missing.' : 'Start your shift on Home first; the servo is picked from your location.'}</p>
+      <a class="btn btn-primary btn-lg" href="#home">Go to Home</a></section>`;
+    return;
+  }
+  const st = S.stations.find((s) => s.id === S.shift.station_id);
+  const live = (k) => S.inter.filter((i) => i.kind === k && !i.voided_at).length + outboxItems().filter((i) => i.fn === 'log_interaction' && i.args.p_shift === S.shift.id && i.args.p_kind === k).length;
+  view.innerHTML = `
+    <div class="hello"><div><h1>Log</h1><p>${esc(st?.name || 'On shift')} · since ${timeOf(S.shift.opened_at)}</p></div><a class="btn btn-sm" href="#close">End of day</a></div>
+    <div class="log-actions">
+      <button class="log-btn" data-action="log-int" data-kind="approach"><span>Approached</span><span class="lb-count" id="cntApproach">${live('approach')}</span><span class="lb-hint">Tap for every person you talk to</span></button>
+      <button class="log-btn" data-action="log-int" data-kind="demo"><span>Demo given</span><span class="lb-count" id="cntDemo">${live('demo')}</span><span class="lb-hint">Showed the product working</span></button>
+    </div>
+    <div class="section-head"><h2>Sale</h2><span class="faint small">${S.sales.filter((s) => !s.voided_at && s.kind === 'sale').length} today</span></div>
+    <div id="sellArea" class="sell-area"></div>`;
+  renderSell();
+}
+
+async function logInteraction(kind, btn) {
+  const args = { p_shift: S.shift.id, p_client_id: uuid(), p_kind: kind };
+  btn.classList.remove('flash'); void btn.offsetWidth; btn.classList.add('flash');
+  if (navigator.vibrate) navigator.vibrate(8);
+  const el = $(kind === 'approach' ? '#cntApproach' : '#cntDemo'); if (el) { el.textContent = String(+el.textContent + 1); el.classList.remove('bump'); void el.offsetWidth; el.classList.add('bump'); }
+  try {
+    const res = await write('log_interaction', args);
+    if (res.status === 'saved') S.inter.unshift({ id: res.data, kind, created_at: new Date().toISOString(), voided_at: null });
+    toast(`${kind === 'approach' ? 'Approach' : 'Demo'} logged`, 'good');
+    renderSell();
+  } catch (err) { fail(err); if (el) el.textContent = String(Math.max(0, +el.textContent - 1)); }
 }
 
 function shiftStatsHtml() {
@@ -489,32 +619,29 @@ function cartTotal() {
   return S.products.reduce((t, p) => t + (S.cart[p.id] || 0) * (currentPrice(p.id, S.shift?.station_id) || 0), 0);
 }
 
-/** Quick sale lives on Home, under the shift card. Re-renders only its own area (and the shift stats). */
+/** The sale panel on the Log tab. Re-renders only its own area. */
 function renderSell() {
   const area = $('#sellArea');
-  if (!area) return; // not on Home
+  if (!area) return;
   if (!S.shift || S.shift.status !== 'open') { area.innerHTML = ''; return; }
-  const stats = $('#shiftStats'); if (stats) stats.innerHTML = shiftStatsHtml();
   const aggregate = S.shift.entry_mode === 'aggregate';
   const pending = outboxItems().filter((i) => i.args.p_shift === S.shift.id && i.fn === 'record_sale');
   const total = cartTotal();
-  const tiles = S.products.map((p) => {
-    const price = currentPrice(p.id, S.shift.station_id);
-    const q = S.cart[p.id] || 0;
-    return `<div class="tile ${q ? 'on' : ''}">
-      <button class="tile-main" data-action="add" data-id="${p.id}" ${price === null ? 'disabled' : ''}>
-        <span class="tile-name">${esc(p.name)}</span><span class="tile-price">${price === null ? 'No price set' : money(price)}</span></button>
-      <div class="stepper">
-        <button class="step" data-action="dec" data-id="${p.id}" aria-label="One less ${esc(p.name)}">−</button>
-        <button class="qty" data-action="qty" data-id="${p.id}" aria-label="Type a quantity for ${esc(p.name)}">${q}</button>
-        <button class="step" data-action="add" data-id="${p.id}" aria-label="One more ${esc(p.name)}">+</button>
-      </div></div>`;
+  const rows = S.products.map((p) => {
+    const price = currentPrice(p.id, S.shift.station_id); const q = S.cart[p.id] || 0;
+    return `<div class="product-row ${q ? 'on' : ''}">
+      <button class="pr-name" data-action="add" data-id="${p.id}" ${price === null ? 'disabled' : ''} style="all:unset;display:grid;gap:2px;cursor:pointer;flex:1">
+        <strong>${esc(p.name)}</strong><span>${price === null ? 'No price set' : money(price)}</span></button>
+      <div class="counter-ctl"><button class="round" data-action="dec" data-id="${p.id}" aria-label="One less ${esc(p.name)}">−</button>
+        <button class="counter-val qty" data-action="qty" data-id="${p.id}" aria-label="Type a quantity for ${esc(p.name)}">${q}</button>
+        <button class="round" data-action="add" data-id="${p.id}" aria-label="One more ${esc(p.name)}">+</button></div></div>`;
   }).join('');
-  const recent = [
-    ...pending.map((i) => ({ pending: true, created_at: i.queuedAt, kind: i.args.p_kind, lines: i.args.p_lines, total: null })),
-    ...S.sales.slice(0, 25).map((s) => ({ ...s, total: s.lines.reduce((t, l) => t + l.qty * l.unit_price_cents - l.discount_cents, 0) * (s.kind === 'refund' ? -1 : 1) })),
-  ];
   const nameOf = (l) => S.products.find((p) => p.id === l.product_id || p.code === l.code)?.name || '?';
+  const items = [
+    ...pending.map((i) => ({ t: 'sale', pending: true, created_at: i.queuedAt, kind: i.args.p_kind, lines: i.args.p_lines, total: null })),
+    ...S.sales.slice(0, 30).map((s) => ({ t: 'sale', ...s, total: s.lines.reduce((a, l) => a + l.qty * l.unit_price_cents - l.discount_cents, 0) * (s.kind === 'refund' ? -1 : 1) })),
+    ...S.inter.filter((i) => !i.voided_at).slice(0, 30).map((i) => ({ t: 'int', ...i })),
+  ].sort((a, b) => String(b.created_at).localeCompare(String(a.created_at))).slice(0, 30);
   area.innerHTML = `
     ${aggregate ? `<p class="notice">Today's totals were saved at End of day. Undo that total below to record individual sales.</p>` : ''}
     <section class="card sell">
@@ -522,7 +649,7 @@ function renderSell() {
         <button role="radio" aria-checked="${S.mode === 'sale'}" data-action="mode" data-mode="sale">Sale</button>
         <button role="radio" aria-checked="${S.mode === 'refund'}" data-action="mode" data-mode="refund">Refund</button>
       </div>
-      <div class="tiles">${tiles}</div>
+      <div class="counters">${rows}</div>
       ${S.mode === 'sale' ? `
       <div class="seg pay" role="radiogroup" aria-label="Payment">
         <button role="radio" aria-checked="${S.pay === 'cash'}" data-action="pay" data-pay="cash">Cash</button>
@@ -533,16 +660,16 @@ function renderSell() {
       <details class="discount"><summary>Discount</summary>
         <div class="row-2"><label class="field">Amount off<input id="discAmt" inputmode="decimal" placeholder="0.00"></label>
         <label class="field">Reason<input id="discWhy" placeholder="e.g. bundle deal"></label></div></details>` : ''}
-      ${S.mode === 'aggregate' ? '<p class="muted small">Use this only if you did not record sales one by one. Enter the whole day\'s units.</p>' : ''}
-      <button class="btn btn-primary btn-xl" data-action="record" ${total ? '' : 'disabled'}>
-        ${S.mode === 'refund' ? 'Refund' : S.mode === 'aggregate' ? 'Save day total' : 'Record sale'} ${total ? money(total) : ''}</button>
+      <button class="btn btn-accent btn-xl" data-action="record" ${total ? '' : 'disabled'}>${S.mode === 'refund' ? 'Refund' : 'Record sale'} ${total ? money(total) : ''}</button>
     </section>
-    <section class="card"><div class="row-between"><h2>Today's sales</h2><span class="muted small">${S.sales.filter((s) => !s.voided_at).length} recorded</span></div>
-      <ul class="list">${recent.map((s) => `<li class="sale ${s.voided_at ? 'void' : ''}">
+    <section class="card"><div class="row-between"><h2>Today</h2><span class="faint small">${S.sales.filter((s) => !s.voided_at).length} sales · ${S.inter.filter((i) => !i.voided_at).length} interactions</span></div>
+      <ul class="list">${items.map((s) => s.t === 'int' ? `<li class="sale"><div><strong>${s.kind === 'approach' ? 'Approached' : 'Demo given'}</strong><span class="faint small">${timeOf(s.created_at)}</span></div>
+          <div class="sale-right"><button class="btn btn-sm btn-ghost" data-action="undo-int" data-id="${s.id}">Undo</button></div></li>`
+        : `<li class="sale ${s.voided_at ? 'void' : ''}">
         <div><strong>${(s.lines || []).map((l) => `${l.qty} × ${esc(nameOf(l))}`).join(', ')}</strong>
-        <span class="muted small">${timeOf(s.created_at)}${s.kind !== 'sale' ? ` · ${s.kind === 'refund' ? 'Refund' : 'Day total'}` : ''}${s.claimed_card_cents ? ' · card' : s.claimed_cash_cents ? ' · cash' : ''}${s.voided_at ? ` · undone: ${esc(s.void_reason)}` : ''}</span></div>
+        <span class="faint small">${timeOf(s.created_at)}${s.kind !== 'sale' ? ` · ${s.kind === 'refund' ? 'Refund' : 'Day total'}` : ''}${s.claimed_card_cents ? ' · card' : s.claimed_cash_cents ? ' · cash' : ''}${s.voided_at ? ` · undone: ${esc(s.void_reason)}` : ''}</span></div>
         <div class="sale-right">${s.pending ? '<span class="chip warn">Not synced</span>' : `<span>${money(s.total)}</span>`}
-        ${!s.pending && !s.voided_at ? `<button class="btn btn-sm btn-ghost" data-action="void" data-id="${s.id}">Undo</button>` : ''}</div></li>`).join('') || '<li class="empty">No sales yet.</li>'}</ul></section>`;
+        ${!s.pending && !s.voided_at ? `<button class="btn btn-sm btn-ghost" data-action="void" data-id="${s.id}">Undo</button>` : ''}</div></li>`).join('') || '<li class="empty">Nothing logged yet today.</li>'}</ul></section>`;
   const split = $('#splitCard');
   if (split) {
     const hint = () => { const c = parseMoney(split.value); $('#splitHint').textContent = c === null ? 'Enter the amount paid by card' : c > total ? 'Card part is more than the total' : `Cash part: ${money(total - c)}`; S.splitCard = split.value; };
@@ -838,6 +965,196 @@ function paperworkCard(job) {
       <button class="btn btn-lg" data-action="confirm-form" ${job.prefill_url ? '' : 'disabled'}>I submitted it and saw "response recorded"</button>` : ''}
     ${['failed', 'attention', 'uncertain'].includes(job.status) ? '<button class="btn" data-action="retry-form">Retry</button>' : ''}
   </section>`;
+}
+
+// ---------------------------------------------------------------- ANALYTICS
+const MONTHS3 = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+async function renderAnalytics(range = S.anRange || 'week', tab = S.anTab || 'overview') {
+  S.anRange = range; S.anTab = tab;
+  const today = todayKey(); const T = targets();
+  const days = await loadRecentDays(190);
+  const all = [...days.values()];
+  const wkStart = periodStart(periodEnd(today, S.org.week_start_dow, S.org.week_length_days), S.org.week_start_dow);
+  const R = {
+    week: { from: wkStart, to: addDays(wkStart, 6), prevFrom: addDays(wkStart, -7), label: 'This week', prevLabel: 'last week' },
+    month: { from: `${today.slice(0, 8)}01`, to: today, prevFrom: null, label: 'This month', prevLabel: 'last month' },
+    quarter: { from: addDays(today, -89), to: today, prevFrom: addDays(today, -179), label: 'Last 90 days', prevLabel: 'previous 90 days' },
+    year: { label: 'Since February' },
+  }[range];
+  if (range === 'month') { const [y, mo] = today.split('-').map(Number); const pm = new Date(Date.UTC(y, mo - 2, 1)).toISOString().slice(0, 10); R.prevFrom = pm; R.prevTo = addDays(R.from, -1); }
+  const inRange = (d, a, b) => d.date >= a && d.date <= b;
+  const head = `<div class="hello"><div><h1>Analytics</h1><p>Built from your recorded shifts and invoices</p></div></div>
+    <div class="seg" role="radiogroup" aria-label="View">${[['overview', 'Overview'], ['locations', 'Locations'], ['goals', 'Goals']].map(([k, v]) => `<button role="radio" aria-checked="${k === tab}" data-action="an-tab" data-tab="${k}">${v}</button>`).join('')}</div>`;
+
+  if (tab === 'goals') return renderGoals(head, days, T, today, wkStart);
+  if (tab === 'locations') return renderLocations(head, all, range, R, today);
+
+  const rangeSeg = `<div class="seg" role="radiogroup" aria-label="Period">${[['week', 'Week'], ['month', 'Month'], ['quarter', '90 days'], ['year', 'Year']].map(([k, v]) => `<button role="radio" aria-checked="${k === range}" data-action="an-range" data-range="${k}">${v}</button>`).join('')}</div>`;
+  if (range === 'year') {
+    const invs = (await select('invoices', (q) => q.eq('employee_id', S.me.id).neq('status', 'void').neq('status', 'draft'))).filter((i) => i.issue_date);
+    const lines = invs.length ? await select('invoice_lines', (q) => q.in('invoice_id', invs.map((i) => i.id))) : [];
+    const byM = new Map();
+    for (const i of invs) { const k = i.issue_date.slice(0, 7); const b = lines.filter((l) => l.invoice_id === i.id && /waka|micro/i.test(l.item)).reduce((t, l) => t + l.qty, 0);
+      const cur = byM.get(k) || { b: 0, c: 0, n: 0 }; cur.b += b; cur.c += i.total_cents; cur.n += 1; byM.set(k, cur); }
+    const keys = [...byM.keys()].sort(); const best = keys.reduce((a, k) => (byM.get(k).b > (byM.get(a)?.b ?? -1) ? k : a), keys[0]);
+    const tot = keys.reduce((t, k) => t + byM.get(k).b, 0); const totC = keys.reduce((t, k) => t + byM.get(k).c, 0);
+    view.innerHTML = `${head}${rangeSeg}
+      <section class="card feature"><div class="big-stat"><strong>${tot.toLocaleString('en-AU')}</strong><span>bottles invoiced since ${keys[0] ? MONTHS3[+keys[0].slice(5) - 1] : '—'}</span></div>
+        <div class="compare"><div><span class="c-label">Invoiced</span><span class="c-value">${moneyShort(totC)}</span></div>
+        <div><span class="c-label">Invoices</span><span class="c-value">${invs.length}</span></div>
+        <div><span class="c-label">Per month</span><span class="c-value">${keys.length ? Math.round(tot / keys.length) : '—'}</span></div></div></section>
+      <section class="card"><div class="row-between"><h2>Bottles by month</h2><span class="faint small">from invoices</span></div><div id="anBars"></div></section>`;
+    bars($('#anBars'), keys.map((k) => ({ label: MONTHS3[+k.slice(5) - 1], value: byM.get(k).b, hi: k === best, tip: `<b>${byM.get(k).b} bottles</b><br>${MONTHS3[+k.slice(5) - 1]} ${k.slice(0, 4)} · ${moneyShort(byM.get(k).c)} invoiced` })), { height: 160 });
+    return;
+  }
+  const cur = summarise(all.filter((d) => inRange(d, R.from, R.to)));
+  const prevTo = R.prevTo || addDays(R.prevFrom, Math.round((Math.min(new Date(today), new Date(R.to)) - new Date(R.from)) / 864e5));
+  const prev = summarise(all.filter((d) => inRange(d, R.prevFrom, prevTo)));
+  // chart series
+  let series = [];
+  if (range === 'week') series = Array.from({ length: 7 }, (_, i) => { const k = addDays(R.from, i); const d = days.get(k); return { k, label: DOW[i], value: d && worked(d) ? d.bottles : 0, d }; });
+  else if (range === 'month') { for (let k = R.from; k <= today; k = addDays(k, 1)) { const d = days.get(k); series.push({ k, label: Number(k.slice(8)) % 5 === 1 ? String(Number(k.slice(8))) : '', value: d && worked(d) ? d.bottles : 0, d }); } }
+  else { for (let w = 12; w >= 0; w--) { const a = addDays(wkStart, -7 * w); const s = summarise(all.filter((d) => inRange(d, a, addDays(a, 6)))); series.push({ k: a, label: w % 3 === 0 ? `${Number(a.slice(8))}/${Number(a.slice(5, 7))}` : '', value: s.bottles, s }); } }
+  const best = series.reduce((a, b) => (b.value > (a?.value ?? -1) ? b : a), null);
+  // heatmap: 12 weeks to this week
+  const hmStart = addDays(wkStart, -7 * 11); const cells = [];
+  for (let i = 0; i < 84; i++) { const k = addDays(hmStart, i); const d = days.get(k); cells.push({ date: k, value: k > today ? null : d && worked(d) ? d.bottles : d?.status === 'day_off' ? 0 : null, tip: `${longDate(k)}${d && worked(d) ? `: ${d.bottles} bottles` : d?.status === 'day_off' ? ': day off' : ''}` }); }
+  // weekday averages over the period window (closed days)
+  const wd = Array.from({ length: 7 }, () => ({ b: 0, n: 0 }));
+  for (const d of all.filter((x) => x.status === 'closed' && x.date >= addDays(today, -90))) { const w = wd[isoDow(d.date) - 1]; w.b += d.bottles; w.n += 1; }
+  const wdAvg = wd.map((w) => (w.n ? w.b / w.n : 0)); const wdBest = wdAvg.indexOf(Math.max(...wdAvg));
+  view.innerHTML = `${head}${rangeSeg}
+    <section class="card feature">
+      <div class="row-between"><span class="faint small">${R.label}</span>${prev.days ? delta(cur.bottles, prev.bottles) : ''}</div>
+      <div class="big-stat"><strong>${cur.bottles}</strong><span>bottles${prev.days ? ` · ${prev.bottles} ${R.prevLabel}${range !== 'quarter' ? ' at this point' : ''}` : ''}</span></div>
+      <div class="compare"><div><span class="c-label">Revenue</span><span class="c-value">${moneyShort(cur.takenDays ? cur.taken : cur.value)}</span></div>
+        <div><span class="c-label">Commission</span><span class="c-value">${moneyShort(cur.commission)}</span></div>
+        <div><span class="c-label">Per day</span><span class="c-value">${cur.days ? cur.perDay.toFixed(1) : '—'}</span></div></div>
+    </section>
+    <section class="card"><div class="row-between"><h2>${range === 'quarter' ? 'Bottles by week' : 'Bottles by day'}</h2>${best?.value ? `<span class="faint small">best ${range === 'quarter' ? 'week' : 'day'} ${best.value}</span>` : ''}</div><div id="anBars"></div></section>
+    <section class="card"><div class="row-between"><h2>Rhythm</h2><span class="faint small">last 12 weeks</span></div>${heatmap(cells, {})}
+      <div class="heat-legend"><span>less</span><span class="hc l1"></span><span class="hc l2"></span><span class="hc l3"></span><span class="hc l4"></span><span>more</span></div></section>
+    <section class="card"><div class="row-between"><h2>Best days of the week</h2><span class="faint small">avg bottles, 90 days</span></div><div id="anWd"></div></section>
+    <section class="card"><h2>Funnel</h2>${cur.approaches ? funnel([{ label: 'Approached', value: cur.approaches }, { label: 'Demos', value: cur.demos }, { label: 'Sales', value: cur.sales }, { label: 'Bottles', value: cur.bottles }])
+      : '<p class="muted small">No approaches logged in this period yet. Use the Log tab during a shift and the funnel fills in.</p>'}</section>`;
+  if (range === 'month') areaChart($('#anBars'), series.map((x, i) => ({ x: String(Number(x.k.slice(8))), y: x.value, showX: i % 5 === 0 || i === series.length - 1,
+    tip: `<b>${x.value} bottles</b><br>${longDate(x.k)}${x.d?.taken != null ? ` · ${money(x.d.taken)}` : x.d?.status === 'day_off' ? ' · day off' : ''}` })), { height: 150 });
+  else bars($('#anBars'), series.map((x) => ({ label: x.label, value: x.value, hi: x === best && x.value > 0,
+    tip: range === 'quarter' ? `<b>${x.value} bottles</b><br>Week of ${dayLabel(x.k)}${x.s?.days ? ` · ${x.s.days} days` : ''}` : `<b>${x.value} bottles</b><br>${longDate(x.k)}${x.d?.taken != null ? ` · ${money(x.d.taken)}` : x.d?.status === 'day_off' ? ' · day off' : ''}` })), { height: 150 });
+  bars($('#anWd'), wdAvg.map((v, i) => ({ label: DOW[i], value: Math.round(v * 10) / 10, hi: i === wdBest && v > 0, tip: `<b>${v.toFixed(1)} bottles</b><br>average ${['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'][i]} · ${wd[i].n} days` })), { height: 110 });
+}
+
+function renderLocations(head, all, range, R, today) {
+  const from = addDays(today, -89);
+  const by = new Map();
+  for (const d of all.filter((x) => worked(x) && x.date >= from)) {
+    const k = d.station_id || 'none'; const s = by.get(k) || []; s.push(d); by.set(k, s);
+  }
+  const rows = [...by].map(([id, list]) => ({ id, s: summarise(list) })).sort((a, b) => b.s.perDay - a.s.perDay);
+  const topPer = Math.max(1, ...rows.map((r) => r.s.perDay));
+  const avgAll = summarise(all.filter((x) => worked(x) && x.date >= from));
+  view.innerHTML = `${head}
+    <p class="muted small" style="padding:0 2px">Last 90 days, ranked by bottles per working day. Days imported from your old log have no servo, so they're grouped separately.</p>
+    ${rows.map((r, i) => { const name = r.id === 'none' ? 'Imported days (no servo)' : S.stations.find((s) => s.id === r.id)?.name || 'Unknown servo';
+      const conv = r.s.conversion; const vs = avgAll.perDay ? r.s.perDay / avgAll.perDay - 1 : 0;
+      return `<article class="loc-card">
+        <div class="lc-head"><div><div class="lc-name">${esc(name)}</div><div class="lc-sub">${r.s.days} day${r.s.days === 1 ? '' : 's'}${i === 0 && rows.length > 1 ? ' · best' : ''}</div></div>
+          ${rows.length > 1 && r.id !== 'none' ? `<span class="delta ${vs > 0.02 ? 'up' : vs < -0.02 ? 'down' : ''}">${Math.abs(vs) < 0.005 ? 'level with avg' : `${vs > 0 ? '+' : '−'}${Math.round(Math.abs(vs) * 100)}% vs avg`}</span>` : ''}</div>
+        <div class="loc-bar"><span style="--w:${r.s.perDay / topPer}"></span></div>
+        <div class="lc-stats"><div><strong>${r.s.bottles}</strong>bottles</div><div><strong>${moneyShort(r.s.takenDays ? r.s.taken : r.s.value)}</strong>revenue</div>
+          <div><strong>${conv !== null ? pctTxt(conv) : r.s.perDay.toFixed(1)}</strong>${conv !== null ? 'conversion' : 'per day'}</div></div></article>`; }).join('') || '<section class="card"><p class="muted">No shifts in the last 90 days.</p></section>'}`;
+}
+
+function renderGoals(head, days, T, today, wkStart) {
+  const all = [...days.values()];
+  const d0 = days.get(today); const wk = summarise(all.filter((d) => d.date >= wkStart && d.date <= today));
+  const mo = summarise(all.filter((d) => d.date >= `${today.slice(0, 8)}01` && d.date <= today));
+  const g = (lbl, val, tgt) => `<div class="goal">${ring({ pct: tgt ? val / tgt : 0, size: 78, stroke: 6, label: '', value: String(val), sub: tgt ? `of ${tgt}` : 'no target' }).replace('<g class="ticks">', '<g class="ticks" style="display:none">')}<span class="g-label">${lbl}</span></div>`;
+  // records
+  const list = all.filter(worked);
+  const bestDay = list.reduce((a, b) => (b.bottles > (a?.bottles ?? -1) ? b : a), null);
+  const weeks = new Map(); for (const d of list) { const k = periodStart(periodEnd(d.date, S.org.week_start_dow, S.org.week_length_days), S.org.week_start_dow); weeks.set(k, (weeks.get(k) || 0) + d.bottles); }
+  const bestWeek = [...weeks].sort((a, b) => b[1] - a[1])[0];
+  let longest = 0; let run = 0; for (const d of [...days.values()].sort((a, b) => a.date.localeCompare(b.date))) { if (d.status === 'day_off') continue; if (worked(d)) { run += 1; longest = Math.max(longest, run); } else run = 0; }
+  const last14 = Array.from({ length: 14 }, (_, i) => { const d = days.get(addDays(today, i - 13)); return d && worked(d) ? (T.day ? d.bottles / T.day : 1) : 0; });
+  const hit = T.day ? last14.filter((v) => v >= 1).length : null;
+  view.innerHTML = `${head}
+    <section class="card feature"><div class="row-between"><h2>Targets</h2><button class="link" data-action="set-targets">${T.day || T.week || T.month ? 'Edit' : 'Set targets'}</button></div>
+      <div class="goals">${g('Today', d0 ? d0.bottles : 0, T.day)}${g('This week', wk.bottles, T.week)}${g('This month', mo.bottles, T.month)}</div>
+      ${!(T.day || T.week || T.month) ? '<p class="muted small">Set daily, weekly and monthly bottle targets to track progress here and on Home.</p>' : ''}</section>
+    <section class="card"><div class="row-between"><h2>Consistency</h2><span class="faint small">last 14 days</span></div>
+      ${capsules(last14)}
+      <p class="muted small">${T.day ? `Target hit on ${hit} of the last 14 days.` : `${last14.filter((v) => v > 0).length} working days in the last 14.`} Current streak: ${streak(days, today)} day${streak(days, today) === 1 ? '' : 's'}.</p></section>
+    <section class="section"><div class="section-head"><h2>Personal records</h2><span class="faint small">since ${list[0] ? dayLabel(list[0].date) : '—'}</span></div>
+      <div class="records">${kpi('Best day', bestDay ? bestDay.bottles : '—', bestDay ? longDate(bestDay.date) : '')}${kpi('Best week', bestWeek ? bestWeek[1] : '—', bestWeek ? `week of ${dayLabel(bestWeek[0])}` : '')}
+        ${kpi('Longest streak', `${longest} days`, 'days off don\'t break it')}${kpi('Days worked', list.length, 'in the app')}</div></section>`;
+}
+
+// ---------------------------------------------------------------- INSIGHTS (editorial briefing)
+async function renderInsights() {
+  const today = todayKey();
+  const days = await loadRecentDays(120);
+  const items = insights({ days, today, targets: targets(), stationName: (id) => S.stations.find((s) => s.id === id)?.name || 'Unknown' });
+  const trend = Array.from({ length: 14 }, (_, i) => { const d = days.get(addDays(today, i - 13)); return d && worked(d) ? d.bottles : 0; });
+  const [lead, ...rest] = items;
+  view.innerHTML = `
+    <div class="brief-head"><h1>Briefing</h1><p>${longDate(today)} · drawn only from what you've recorded</p></div>
+    ${lead ? `<section class="card feature lead-story"><span class="k">${esc(lead.kicker)}</span><h2>${esc(lead.title)}</h2><p>${esc(lead.body)}</p>
+      <div style="margin-top:16px">${spark(trend, { w: 300, h: 46 }).replace('width="300"', 'width="100%"').replace('<svg', '<svg preserveAspectRatio="none"')}</div>
+      <p class="faint small" style="margin-top:6px">Bottles per day, last 14 days</p></section>`
+    : '<section class="card"><h2>Not enough data yet</h2><p class="muted">Insights appear once there are a few recorded days. Nothing here is estimated.</p></section>'}
+    ${rest.length ? `<section class="card"><div class="brief">${rest.map((x) => `<article class="brief-item ${x.tone}"><span class="k"><i></i>${esc(x.kicker)}</span><h3>${esc(x.title)}</h3><p>${esc(x.body)}</p></article>`).join('')}</div></section>` : ''}
+    <p class="faint small" style="text-align:center;padding:4px 16px">Each line is calculated from your shifts, sales and logged approaches. When the data isn't there, the insight isn't shown.</p>`;
+}
+
+// ---------------------------------------------------------------- PROFILE
+async function renderProfile() {
+  const T = targets();
+  view.innerHTML = `
+    <section class="card"><div class="profile">
+        <label class="photo-btn" aria-label="Change profile photo">${avatarHtml('avatar lg')}<input id="avatarInput" type="file" accept="image/*" hidden></label>
+        <div><h2>${esc(S.me.full_name)}</h2><span class="muted small">${esc(S.me.invite_email)}</span><span class="chip good" style="justify-self:start">${S.me.role}</span></div></div></section>
+    <section class="card tight"><div class="row-between"><h2>Targets</h2><button class="link" data-action="set-targets">Edit</button></div>
+      <div class="compare"><div><span class="c-label">Day</span><span class="c-value">${T.day ?? '—'}</span></div><div><span class="c-label">Week</span><span class="c-value">${T.week ?? '—'}</span></div><div><span class="c-label">Month</span><span class="c-value">${T.month ?? '—'}</span></div></div></section>
+    <section class="card tight"><ul class="menu">
+      <li><a href="#invoices">${icon('doc')}Invoices<span class="m-meta"></span></a></li>
+      <li><a href="#history">${icon('clock')}Shift history<span class="m-meta"></span></a></li>
+      <li><a href="#receipts">${icon('receipt')}Receipts<span class="m-meta"></span></a></li>
+      <li><a href="#settings">${icon('card')}Invoice details<span class="m-meta"></span></a></li>
+      ${isManager() ? `<li><a href="#team">${icon('team')}Team<span class="m-meta"></span></a></li>` : ''}
+      ${isAdmin() ? `<li><a href="#admin">${icon('gear')}Admin<span class="m-meta"></span></a></li>` : ''}
+    </ul></section>
+    <button class="btn btn-ghost" data-action="sign-out">${ICON.out.replace('<svg', '<svg width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8"')}Sign out</button>`;
+  $('#avatarInput').onchange = async (e) => {
+    const file = e.target.files?.[0]; if (!file) return;
+    try {
+      toast('Uploading photo…');
+      const blob = await squareImage(file, 512);
+      const path = await uploadImage({ bucket: 'avatars', orgId: S.org.id, employeeId: S.me.id, folder: 'avatar', name: 'me', blob });
+      await rpc('set_my_avatar', { p_path: path });
+      S.me.avatar_path = path; await loadAvatar(); renderProfile(); toast('Profile photo updated', 'good');
+    } catch (err) { fail(err); }
+  };
+}
+
+function targetsSheet() {
+  const T = targets();
+  const days = S.days ? [...S.days.values()].filter((d) => worked(d) && d.status === 'closed') : [];
+  const avg = days.length ? summarise(days.slice(-30)).perDay : null;
+  openSheet(`<h2>Targets</h2><p class="muted small">Bottles of all products together.${avg ? ` Your recent average is ${avg.toFixed(1)} a day.` : ''}</p>
+    <form id="tgForm" class="stack">
+      <div class="row-2"><label class="field">Daily<input name="day" inputmode="numeric" value="${T.day ?? ''}" placeholder="${avg ? Math.ceil(avg * 1.15) : 'e.g. 30'}"></label>
+        <label class="field">Weekly<input name="week" inputmode="numeric" value="${T.week ?? ''}" placeholder="optional"></label></div>
+      <label class="field">Monthly<input name="month" inputmode="numeric" value="${T.month ?? ''}" placeholder="optional"></label>
+      <button class="btn btn-primary btn-lg">Save targets</button></form>`);
+  const f = $('#tgForm');
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    const n = (v) => (v.trim() ? parseInt(v, 10) : null);
+    const vals = [n(f.day.value), n(f.week.value), n(f.month.value)];
+    if (vals.some((v) => v !== null && !(v > 0))) return toast('Targets are whole numbers above 0', 'bad');
+    try { await rpc('set_my_targets', { p_day: vals[0], p_week: vals[1], p_month: vals[2] }); [S.me.target_day, S.me.target_week, S.me.target_month] = vals; closeSheet(); toast('Targets saved', 'good'); route(); } catch (err) { fail(err); }
+  };
 }
 
 // ---------------------------------------------------------------- HISTORY
@@ -1242,6 +1559,12 @@ view.addEventListener('click', async (e) => {
         await rpc('revise_invoice', { p_invoice: id, p_reason: why }); renderInvoices(); break; }
       case 'pick-week': await renderInvoices(el.dataset.end); window.scrollTo({ top: 0, behavior: 'smooth' }); break;
       case 'invoice-sheet': await invoiceSheet(id); break;
+      case 'home-day': await renderHome(el.dataset.date); break;
+      case 'log-int': await logInteraction(el.dataset.kind, el); break;
+      case 'undo-int': await rpc('undo_interaction', { p_id: id }); S.inter = S.inter.filter((i) => i.id !== id); renderLog(); toast('Removed'); break;
+      case 'set-targets': targetsSheet(); break;
+      case 'an-tab': await renderAnalytics(S.anRange, el.dataset.tab); break;
+      case 'an-range': await renderAnalytics(el.dataset.range, 'overview'); break;
       case 'add-station': await addStationSheet(); break;
       case 'eod-confirm': { const sel = $('#whereSel'); if (sel && !$('#wherePick').hidden) S.eod.station = sel.value; S.eod.confirmed = true; renderClose(); setTimeout(() => $('#numbersCard')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 60); break; }
       case 'eod-change': { $('#wherePick').hidden = false; el.hidden = true; const sel = $('#whereSel'); sel.focus(); sel.onchange = () => { S.eod.station = sel.value; $('.where-name').textContent = S.stations.find((x) => x.id === sel.value)?.name || ''; checkWhere(); }; break; }
@@ -1301,7 +1624,7 @@ $('#sheet').addEventListener('change', async (e) => {
 });
 
 // ---------------------------------------------------------------- router & boot
-const ROUTES = { home: renderHome, sell: async () => { await renderHome(); $('#sellArea')?.scrollIntoView({ behavior: 'smooth', block: 'start' }); }, receipts: renderReceipts, close: renderClose, history: renderHistory, invoices: renderInvoices, team: renderTeam, settings: renderSettings, admin: renderAdmin };
+const ROUTES = { home: () => renderHome(), log: renderLog, sell: renderLog, analytics: () => renderAnalytics(), insights: renderInsights, profile: renderProfile, receipts: renderReceipts, close: renderClose, history: renderHistory, invoices: renderInvoices, team: renderTeam, settings: renderSettings, admin: renderAdmin };
 
 async function route() {
   const name = (location.hash.slice(1) || 'home').split('?')[0];

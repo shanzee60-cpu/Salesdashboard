@@ -46,7 +46,7 @@ export const uuid = () => (crypto.randomUUID ? crypto.randomUUID()
 // ---------------------------------------------------------------- outbox
 const OUTBOX_KEY = 'wakawax-outbox-v1';
 // Only idempotent calls (they carry p_client_id) may be queued.
-export const QUEUEABLE = new Set(['record_sale', 'add_payment', 'add_cash_movement']);
+export const QUEUEABLE = new Set(['log_interaction', 'record_sale', 'add_payment', 'add_cash_movement']);
 
 function readOutbox() {
   try { return JSON.parse(localStorage.getItem(OUTBOX_KEY) || '[]'); } catch { return []; }
