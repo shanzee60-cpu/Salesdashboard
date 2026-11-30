@@ -1,5 +1,6 @@
 import { supabase, rpc, select, write, flushOutbox, outboxItems, onOutboxChange, uuid,
-  uploadReceipt, queueUpload, dropUpload, pendingUploads, signedUrl, signedUrls, uploadImage, uploadInvoicePdf } from './api.js';
+  uploadReceipt, queueUpload, dropUpload, pendingUploads, signedUrl, signedUrls, uploadImage, uploadInvoicePdf,
+  storeReceiptPhoto, readReceiptsOnServer, registerReceipt } from './api.js';
 import { money, moneyShort, signedMoney, parseMoney, todayKey, addDays, periodEnd, periodStart, dayLabel, longDate,
   invoiceDate, timeOf, esc, isoDow } from './util.js';
 import { sha256Hex, compressImage, readReceipt } from './receipts.js';
@@ -789,24 +790,29 @@ async function handleReceiptFiles(files) {
     const row = document.createElement('p'); row.className = 'muted small'; row.textContent = `${file.name}: preparing…`; box.append(row);
     try {
       const sha256 = await sha256Hex(file);
-      const blob = await compressImage(file);
-      let ocr = null;
-      if (S.ocr) { row.textContent = `${file.name}: reading the receipts…`; ocr = await readReceipt(await compressImage(file, { maxSide: 3200, quality: 0.92 })); if (!ocr) row.textContent = `${file.name}: could not read automatically; check by hand`; }
+      const blob = await compressImage(file, { maxSide: 2400, quality: 0.9 });
+      const item = { shiftId: S.shift.id, orgId: S.org.id, employeeId: S.me.id, blob, sha256, ocr: null };
+      let path;
       row.textContent = `${file.name}: uploading…`;
-      const item = { shiftId: S.shift.id, orgId: S.org.id, employeeId: S.me.id, blob, sha256, ocr };
-      try {
-        const res = await uploadReceipt(item);
-        const x = ocr?.extraction;
-        if (!res.duplicate && x?.amount_cents && !x.uncertain && x.kind !== 'settlement') {
-          // Clear read: count it straight away (it can still be removed). Unclear ones wait for a check.
-          const c = await rpc('confirm_receipt', { p_receipt: res.id, p_kind: 'transaction', p_amount_cents: x.amount_cents, p_is_refund: !!x.is_refund, p_provider: x.provider || null, p_txn_ref: x.txn_ref || null }).catch(() => null);
-          row.textContent = c && !c.duplicate ? `${x.multi ? `${x.receipts.filter((y) => !y.declined).length} receipts read, ` : ''}${money(x.amount_cents)} added` : `${file.name}: uploaded, check the amount`;
-        } else row.textContent = res.duplicate ? `${file.name}: already uploaded before (duplicate ignored)` : `${file.name}: uploaded, check the amount`;
-      } catch (e) {
+      try { path = await storeReceiptPhoto(item); } catch (e) {
         if (!e.offline) throw e;
-        await queueUpload(item);
-        row.textContent = `${file.name}: no signal, will upload automatically`;
+        await queueUpload(item); row.textContent = `${file.name}: no signal, it will upload and wait for a check`; continue;
       }
+      row.textContent = 'Reading the receipts…';
+      let x = await readReceiptsOnServer(path);                       // Claude reads the photo on the server
+      let ocr = x ? { text: null, confidence: null, extraction: x } : null;
+      if (!x && S.ocr) {                                               // fallback: on-device reader, always checked by a person
+        row.textContent = 'Reading the receipts on this phone (slower)…';
+        ocr = await readReceipt(file);
+        if (ocr?.extraction?.multi) ocr.extraction.uncertain = true;
+        x = ocr?.extraction || null;
+      }
+      const res = await registerReceipt(item, path, ocr);
+      if (!res.duplicate && x?.amount_cents && !x.uncertain && x.kind !== 'settlement') {
+        // Every receipt read clearly and adds up: count it now (it can still be removed).
+        const c = await rpc('confirm_receipt', { p_receipt: res.id, p_kind: 'transaction', p_amount_cents: x.amount_cents, p_is_refund: !!x.is_refund, p_provider: x.provider || null, p_txn_ref: x.txn_ref || null }).catch(() => null);
+        row.textContent = c && !c.duplicate ? `${x.multi ? `${x.receipts.filter((y) => !y.declined).length} receipts read, ` : ''}${money(x.amount_cents)} added` : 'Uploaded, check the amounts';
+      } else row.textContent = res.duplicate ? 'That photo was already added (ignored)' : 'Check the amounts below';
     } catch (e) { row.textContent = `${file.name}: ${e.message}`; row.className = 'flag bad'; }
   }
   await refreshReceipts();

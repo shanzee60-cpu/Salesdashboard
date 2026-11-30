@@ -102,6 +102,31 @@ function loadTesseract() {
   return tesseractPromise;
 }
 
+// ---------------------------------------------------------------- receipts side by side: find each paper strip (pure; unit tested)
+/**
+ * profile[x] = share of bright (paper) pixels in column x of a small greyscale copy.
+ * Receipts are bright strips; the gaps between them dip. Returns [start, end) ranges, one per receipt.
+ */
+export function receiptColumns(profile, { dip = 0.8, minWidth = 0.08 } = {}) {
+  const n = profile.length; if (!n) return [];
+  const sm = profile.map((_, i) => { let t = 0; let c = 0; for (let j = -2; j <= 2; j++) if (profile[i + j] != null) { t += profile[i + j]; c++; } return t / c; });
+  const win = Math.max(2, Math.round(n * 0.06)); const isDip = [];
+  for (let x = 0; x < n; x++) {
+    let L = 0; let R = 0;
+    for (let j = Math.max(0, x - win); j < x; j++) L = Math.max(L, sm[j]);
+    for (let j = x + 1; j <= Math.min(n - 1, x + win); j++) R = Math.max(R, sm[j]);
+    isDip.push(sm[x] < dip * Math.min(L, R));
+  }
+  const cuts = [];
+  for (let x = 0; x < n;) { if (!isDip[x]) { x++; continue; } let y = x; let m = x; while (y < n && isDip[y]) { if (sm[y] < sm[m]) m = y; y++; } cuts.push(m); x = y; }
+  let lo = 0; while (lo < n && sm[lo] < 0.12) lo++;
+  let hi = n - 1; while (hi > 0 && sm[hi] < 0.12) hi--;
+  const edges = [lo, ...cuts.filter((c) => c > lo && c < hi), hi];
+  const segs = [];
+  for (let i = 0; i + 1 < edges.length; i++) segs.push([edges[i], edges[i + 1]]);
+  return segs.filter(([a, b]) => b - a >= n * minWidth && sm.slice(a, b).reduce((t, v) => t + v, 0) / (b - a) > 0.25);
+}
+
 // ---------------------------------------------------------------- several receipts in one photo (pure; unit tested)
 const SKIP = /SUB\s?TOTAL|TIP|CASH ?OUT|SURCHARGE|BALANCE|CHANGE|TAX|GST|DISCOUNT/i;
 const KEYED = /\b(TOTAL|PURCHASE|AMOUNT|AMT|SALE|AUD)\b/i;
@@ -118,7 +143,7 @@ const amountsIn = (line) => [...line.matchAll(MONEY)].map((m) => Number(m[2].rep
 export function parseReceiptsPhoto({ text = '', blocks = null } = {}) {
   const groups = (blocks && blocks.length ? blocks : [String(text).split(/\r?\n/)]).map((b) => b.map((l) => String(l).trim()).filter(Boolean));
   const units = [];
-  const fresh = () => ({ lines: [], total: [], keyed: [], approved: false, declined: false, refund: false, ref: null });
+  const fresh = () => ({ lines: [], total: [], keyed: [], extra: [], approved: false, declined: false, refund: false, ref: null });
   let cur = fresh();
   const close = () => { if (cur.keyed.length || cur.total.length) units.push(cur); cur = fresh(); };
   for (const g of groups) {
@@ -129,6 +154,7 @@ export function parseReceiptsPhoto({ text = '', blocks = null } = {}) {
       if (keyedLine && cur.approved && (cur.keyed.length || cur.total.length)) close();
       cur.lines.push(line);
       if (keyedLine) { if (/\bTOTAL\b/i.test(line)) cur.total.push(...amts); else cur.keyed.push(...amts); }
+      else if (amts.length && /SURCHARGE|\bTIP\b|GRATUITY|CASH ?OUT/i.test(line)) cur.extra.push(...amts);
       if (/APPROVED|ACCEPTED|TRANSACTION SUCCESSFUL/i.test(line)) cur.approved = true;
       if (/DECLINED|CANCELLED|NOT APPROVED/i.test(line)) cur.declined = true;
       if (/\bREFUND\b|\bRETURN\b/i.test(line)) cur.refund = true;
@@ -147,7 +173,13 @@ export function parseReceiptsPhoto({ text = '', blocks = null } = {}) {
   for (const u of units) {
     const totals = [...new Set(u.total)]; const keyed = [...new Set(u.keyed)];
     let amount = null; let unclear = false;
-    if (totals.length === 1) amount = totals[0];
+    const extra = [...new Set(u.extra)].reduce((t, c) => t + c, 0);
+    if (totals.length === 1 && keyed.length === 1) {
+      // PURCHASE (+ surcharge/tip) must equal TOTAL. The large TOTAL print is the one OCR misreads most,
+      // so when they disagree we keep PURCHASE + extras and ask for a check.
+      const expected = keyed[0] + extra;
+      amount = expected; unclear = expected !== totals[0];
+    } else if (totals.length === 1) amount = totals[0];
     else if (totals.length > 1) { amount = Math.max(...totals); unclear = true; }
     else if (keyed.length === 1) amount = keyed[0];
     else if (keyed.length > 1) { amount = Math.max(...keyed); unclear = true; }
@@ -170,23 +202,49 @@ export function parseReceiptsPhoto({ text = '', blocks = null } = {}) {
   };
 }
 
+/** Cut a photo into one image per receipt strip (browser). Falls back to the whole photo. */
+async function receiptCrops(file) {
+  const bmp = await createImageBitmap(file);
+  const W = 800; const H = Math.round((bmp.height * W) / bmp.width);
+  const small = document.createElement('canvas'); small.width = W; small.height = H;
+  const sctx = small.getContext('2d', { willReadFrequently: true }); sctx.drawImage(bmp, 0, 0, W, H);
+  const px = sctx.getImageData(0, 0, W, H).data; const y0 = Math.floor(H * 0.25); const prof = [];
+  for (let x = 0; x < W; x++) { let b = 0; for (let y = y0; y < H; y++) { const i = (y * W + x) * 4; if (0.299 * px[i] + 0.587 * px[i + 1] + 0.114 * px[i + 2] > 170) b++; } prof.push(b / (H - y0)); }
+  const cols = receiptColumns(prof);
+  const ranges = cols.length >= 2 ? cols : [[0, W]];
+  const sx = bmp.width / W; const out = [];
+  for (const [a, b] of ranges) {
+    const left = Math.max(0, Math.round((a - 4) * sx)); const width = Math.min(bmp.width - left, Math.round((b - a + 8) * sx));
+    const top = ranges.length > 1 ? Math.round(bmp.height * 0.15) : 0; const height = bmp.height - top;
+    const scale = Math.min(2.5, 1400 / width);
+    const c = document.createElement('canvas'); c.width = Math.round(width * scale); c.height = Math.round(height * scale);
+    const ctx = c.getContext('2d'); ctx.filter = 'grayscale(1) contrast(1.4)';
+    ctx.drawImage(bmp, left, top, width, height, 0, 0, c.width, c.height);
+    out.push(await new Promise((res) => c.toBlob(res, 'image/png')));
+  }
+  return out;
+}
+
 /**
  * Runs OCR on the device on a photo that may hold several receipts. Resolves null (never throws) when OCR is unavailable.
  * Uses the reader's layout blocks so receipts lying side by side are not mixed line by line.
  */
-export async function readReceipt(blob, { timeoutMs = 60000 } = {}) {
+export async function readReceipt(blob, { timeoutMs = 90000 } = {}) {
   let worker = null;
   try {
     const T = await loadTesseract();
     const job = (async () => {
       worker = await T.createWorker('eng');
-      await worker.setParameters({ tessedit_pageseg_mode: '3', preserve_interword_spaces: '1' });
-      return worker.recognize(blob, {}, { text: true, blocks: true });
+      await worker.setParameters({ tessedit_pageseg_mode: '4', preserve_interword_spaces: '1' });
+      // one strip per receipt, so lines from neighbouring receipts are never mixed
+      const crops = await receiptCrops(blob).catch(() => [blob]);
+      const texts = []; let conf = 0;
+      for (const crop of crops) { const r = await worker.recognize(crop); texts.push(r.data.text || ''); conf += r.data.confidence || 0; }
+      return { texts, confidence: conf / crops.length };
     })();
     const res = await Promise.race([job, new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), timeoutMs))]);
-    const data = res?.data || {};
-    const text = data.text || '';
-    const blocks = (data.blocks || []).map((b) => (b.paragraphs || []).flatMap((p) => (p.lines || []).map((l) => l.text)));
+    const text = res.texts.join('\n\n'); const data = { confidence: res.confidence };
+    const blocks = res.texts.map((t) => t.split(/\r?\n/));
     const multi = parseReceiptsPhoto({ text, blocks });
     // one clean receipt reads better with the single-receipt rules (keeps provider, date, settlement detection)
     const single = parseReceiptText(text);

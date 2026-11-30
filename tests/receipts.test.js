@@ -98,3 +98,20 @@ test('a receipt with no clear total makes the photo need a check (nothing guesse
   assert.equal(none.amount_cents, null);
   assert.equal(none.uncertain, true);
 });
+
+import { receiptColumns } from '../web/js/receipts.js';
+
+test('PURCHASE and TOTAL disagree: keep PURCHASE and ask for a check (TOTAL print is the usual misread)', () => {
+  const r = parseReceiptsPhoto({ blocks: [['PURCHASE $100.00', 'TOTAL AUD $100.60', 'APPROVED']] });
+  assert.equal(r.receipts[0].amount_cents, 10000);
+  assert.equal(r.receipts[0].clear, false);
+  assert.equal(r.uncertain, true);
+});
+
+test('finds four receipts laid side by side from the brightness profile', () => {
+  // profile measured on a real photo of four Smartpay receipts on a table (sampled every 8px of 800)
+  const samples = [0, 0, 0, .34, .66, .69, .8, .69, .67, .73, .72, .68, .62, .74, .74, .74, .72, .68, .74, .8, .75, .76, .74, .76, .75, .84, .82, .28, .4, .72, .63, .68, .62, .66, .66, .67, .66, .64, .64, .65, .66, .68, .69, .7, .69, .68, .66, .72, .63, .74, .73, .65, .44, .62, .55, .6, .59, .58, .58, .64, .61, .6, .63, .68, .66, .65, .62, .59, .67, .63, .6, .6, .57, .59, .56, .54, .36, .3, .45, .47, .57, .58, .58, .59, .6, .64, .64, .6, .59, .64, .61, .61, .56, .52, .43, .34, .29, .2, .1, .01];
+  const prof = samples.flatMap((v) => Array(8).fill(v));
+  const cols = receiptColumns(prof);
+  assert.equal(cols.length, 4);
+});

@@ -121,6 +121,7 @@ export function createClient() {
       T.calls.push({ fn, args });
       try { return { data: RPC[fn] ? RPC[fn](args) : null, error: null }; } catch (e) { return { data: null, error: { message: e.message } }; }
     },
+    functions: { invoke: async (name, { body }) => { T.calls.push({ fn: `fn:${name}`, args: body }); return T.serverReader ? { data: { extraction: T.serverReader(body) }, error: null } : { data: null, error: { message: 'not_configured' } }; } },
     storage: { from: () => ({ upload: async () => ({ error: null }), createSignedUrl: async () => ({ data: { signedUrl: 'about:blank' } }) }) },
   };
 }

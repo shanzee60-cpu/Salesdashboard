@@ -135,6 +135,30 @@ export async function pendingUploads() {
 }
 
 /** Upload a receipt photo to private storage and register it. Same file twice is detected by hash. */
+/** Store the photo only (no database row yet). Returns its storage path. */
+export async function storeReceiptPhoto({ orgId, employeeId, shiftId, blob, sha256 }) {
+  const path = `${orgId}/${employeeId}/${shiftId}/${sha256}.jpg`;
+  const up = await supabase.storage.from('receipts').upload(path, blob, { contentType: blob.type || 'image/jpeg', upsert: false });
+  if (up.error && !/exists|Duplicate/i.test(up.error.message)) throw friendly(up.error);
+  return path;
+}
+
+/** Ask the server to read the receipts in a stored photo (Claude). Resolves null when the reader isn't available. */
+export async function readReceiptsOnServer(path) {
+  try {
+    const { data, error } = await supabase.functions.invoke('read-receipts', { body: { path } });
+    if (error || !data?.extraction) return null;
+    return data.extraction;
+  } catch { return null; }
+}
+
+export async function registerReceipt({ shiftId, sha256 }, path, ocr) {
+  return rpc('register_receipt', {
+    p_shift: shiftId, p_storage_path: path, p_file_sha256: sha256,
+    p_ocr_text: ocr?.text ?? null, p_extraction: ocr?.extraction ?? null, p_ocr_confidence: ocr?.confidence ?? null,
+  });
+}
+
 export async function uploadReceipt({ shiftId, orgId, employeeId, blob, sha256, ocr }) {
   const path = `${orgId}/${employeeId}/${shiftId}/${sha256}.jpg`;
   const up = await supabase.storage.from('receipts').upload(path, blob, { contentType: blob.type || 'image/jpeg', upsert: false });
