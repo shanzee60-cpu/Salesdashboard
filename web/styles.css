@@ -522,3 +522,11 @@ main:focus, main:focus-visible { outline: none; }
 .cardbox .receipt { background: var(--s1); }
 .cardbox .file-btn { flex: 1 1 180px; }
 .paper { display: grid; gap: var(--sp-4); }
+
+/* ---- one photo, several receipts */
+.receipt.multi { gap: var(--sp-2); }
+.amts { display: grid; gap: 6px; }
+.amt-row { display: grid; grid-template-columns: 110px 1fr auto; align-items: center; gap: var(--sp-2); }
+.amt-row .amt { min-height: 42px; font-variant-numeric: tabular-nums; font-weight: 600; }
+.amt-row.unclear .amt { border-color: var(--warn); background: var(--warn-soft); }
+.amt-total { font-size: var(--t-xl); font-variant-numeric: tabular-nums; }

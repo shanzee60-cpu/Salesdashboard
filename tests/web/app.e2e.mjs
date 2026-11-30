@@ -256,20 +256,30 @@ await step('delete a shift, start again, and close with day totals using the cou
   await page.fill('.counter-val[data-code=MF]', '2');
   // a receipt photo: the amount couldn't be read (no OCR here), so it waits for a check, then counts
   const jpeg = Buffer.from('/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AKp//2Q==', 'base64');
+  // 1) one photo of two receipts, read clearly -> both added to the card total automatically
+  await page.evaluate(() => { window.Tesseract = { createWorker: async () => ({ setParameters: async () => {}, terminate: async () => {},
+    recognize: async () => ({ data: { text: '', confidence: 88, blocks: [
+      { paragraphs: [{ lines: [{ text: 'SQUARE' }, { text: 'TOTAL $25.00' }, { text: 'APPROVED' }, { text: 'REF 1001' }] }] },
+      { paragraphs: [{ lines: [{ text: 'PURCHASE $50.00' }, { text: 'SURCHARGE $0.75' }, { text: 'TOTAL $50.75' }, { text: 'APPROVED' }, { text: 'REF 1002' }] }] }] } }) }) }; });
+  await page.setInputFiles('#eodReceipts', { name: 'all-receipts.jpg', mimeType: 'image/jpeg', buffer: Buffer.concat([jpeg, Buffer.from([1])]) });
+  await page.locator('#cardTotal').getByText('$75.75').waitFor({ timeout: 15000 });
+  await page.locator('.cardbox').getByText(/2 receipts in one photo/).waitFor();
+  await page.evaluate(() => { delete window.Tesseract; });
+  // 2) a photo that can't be read -> waits for a check before it counts
   await page.setInputFiles('#eodReceipts', { name: 'receipt.jpg', mimeType: 'image/jpeg', buffer: jpeg });
   await page.locator('.cardbox form.receipt input[name=amount]').waitFor({ timeout: 15000 });
   await page.click('[data-action=eod-close]');
   await page.locator('#toast').getByText(/Check 1 receipt/).waitFor();
   await page.fill('.cardbox form.receipt input[name=amount]', '60');
   await page.click('.cardbox [data-action=confirm-receipt]');
-  await page.locator('#cardTotal').getByText('$60.00').waitFor();
+  await page.locator('#cardTotal').getByText('$135.75').waitFor();
   await page.fill('#eodCash', '40');
-  await page.locator('#eodLive').getByText('$95.00', { exact: true }).waitFor(); // 3 x 25 + 2 x 10
+  await page.locator('#eodLive').getByText('$95.00', { exact: true }).waitFor(); // product value: 3 x 25 + 2 x 10
   await page.click('[data-action=eod-close]'); await page.click('#askOk');
   await page.getByRole('heading', { name: 'Day summary' }).waitFor();
   const c = (await calls('end_of_day')).at(-1);
   assert.deepEqual(c.args.p_units, { WW: 3, MF: 2 });
-  assert.equal(c.args.p_card_cents, 6000, 'card total = confirmed receipts');
+  assert.equal(c.args.p_card_cents, 13575, 'card total = all confirmed receipts (75.75 from one photo + 60 checked)');
   const sh = await page.evaluate(() => window.__mock.db.shifts.filter((x) => x.status !== 'cancelled').at(-1));
   assert.equal(c.args.p_station, sh.station_id, 'closes at the station the shift is at');
 });

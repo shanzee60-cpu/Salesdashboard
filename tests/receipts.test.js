@@ -65,3 +65,36 @@ test('working weeks: Mon–Sun and Mon–Sat', () => {
   assert.equal(dayLabel('2026-11-30'), 'Mon 30/11');
   assert.equal(addDays('2026-12-31', 1), '2027-01-01');
 });
+
+import { parseReceiptsPhoto } from '../web/js/receipts.js';
+
+test('one photo with several receipts: one amount per receipt, added up', () => {
+  const r = parseReceiptsPhoto({ blocks: [
+    ['SQUARE', 'PURCHASE $25.00', 'TOTAL $25.00', 'APPROVED', 'REF 0001', 'CUSTOMER COPY'],
+    ['SQUARE', 'PURCHASE $50.00', 'SURCHARGE $0.75', 'TOTAL $50.75', 'APPROVED', 'REF 0002', 'CUSTOMER COPY'],
+    ['SQUARE', 'TOTAL AUD $75.00', 'APPROVED 00', 'REF 0003'],
+  ] });
+  assert.deepEqual(r.receipts.map((x) => x.amount_cents), [2500, 5075, 7500]);
+  assert.equal(r.amount_cents, 15075);
+  assert.equal(r.uncertain, false);
+});
+
+test('receipts stacked in one block are split at APPROVED / copy lines', () => {
+  const r = parseReceiptsPhoto({ text: 'TOTAL $25.00\nAPPROVED\nCUSTOMER COPY\nTOTAL $40.00\nAPPROVED\nTOTAL $25.00\nAPPROVED\nTHANK YOU' });
+  assert.deepEqual(r.receipts.map((x) => x.amount_cents), [2500, 4000, 2500]);
+  assert.equal(r.amount_cents, 9000);
+});
+
+test('the same receipt photographed twice (same reference) counts once; declined ones are left out', () => {
+  const r = parseReceiptsPhoto({ blocks: [['TOTAL $30.00', 'APPROVED', 'REF 7788'], ['TOTAL $30.00', 'APPROVED', 'REF 7788'], ['TOTAL $20.00', 'DECLINED', 'REF 9900']] });
+  assert.equal(r.amount_cents, 3000);
+  assert.ok(r.notes.some((n) => /declined/i.test(n)));
+});
+
+test('a receipt with no clear total makes the photo need a check (nothing guessed)', () => {
+  const r = parseReceiptsPhoto({ blocks: [['TOTAL $25.00', 'APPROVED'], ['PURCHASE $10.00', 'PURCHASE $12.00']] });
+  assert.equal(r.uncertain, true);
+  const none = parseReceiptsPhoto({ text: 'blurry nothing here' });
+  assert.equal(none.amount_cents, null);
+  assert.equal(none.uncertain, true);
+});

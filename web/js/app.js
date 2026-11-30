@@ -723,6 +723,7 @@ async function renderReceipts() {
       <button class="btn">Add payment</button></form></section>` : ''}`;
   const files = $('#receiptFiles');
   if (files) files.onchange = () => handleReceiptFiles([...files.files]);
+  view.querySelectorAll('form.receipt.multi').forEach(syncMulti);
   const t = $('#ocrToggle'); if (t) t.onchange = () => { S.ocr = t.checked; };
   const mp = $('#manualPay');
   if (mp) mp.onsubmit = async (e) => {
@@ -739,6 +740,20 @@ async function renderReceipts() {
 
 function receiptReview(r) {
   const x = r.extraction || {};
+  if (x.multi) {
+    const found = (x.receipts || []).filter((y) => !y.declined);
+    const rows = (found.length ? found : [{ amount_cents: null }]).map((y) => `<div class="amt-row ${y.clear ? '' : 'unclear'}"><input class="amt" inputmode="decimal" value="${y.amount_cents ? (y.amount_cents / 100).toFixed(2) : ''}" placeholder="0.00" aria-label="Receipt amount">
+      <span class="faint small">${y.clear ? 'read clearly' : y.amount_cents ? 'check this one' : 'type the amount'}</span><button type="button" class="btn btn-sm btn-ghost" data-action="amt-del" aria-label="Remove this amount">Remove</button></div>`).join('');
+    return `<form class="receipt multi" data-receipt="${r.id}">
+      <div class="row-between"><strong>${found.length || 'No'} receipt${found.length === 1 ? '' : 's'} found in the photo</strong><button type="button" class="btn btn-sm btn-ghost" data-action="view-receipt" data-path="${esc(r.storage_path)}">Photo</button></div>
+      ${x.notes?.length ? x.notes.map((n) => `<p class="flag warn">${esc(n)}</p>`).join('') : ''}
+      <div class="amts">${rows}</div>
+      <button type="button" class="link" data-action="amt-add">+ Add a receipt it missed</button>
+      <input type="hidden" name="amount"><input type="hidden" name="kind" value="transaction"><input type="hidden" name="ref" value=""><input type="hidden" name="provider" value=""><input type="checkbox" name="refund" hidden>
+      <div class="row-between"><span class="muted">Total of this photo</span><strong class="amt-total">$0.00</strong></div>
+      <div class="btn-row"><button class="btn btn-primary" data-action="confirm-receipt">Add to card total</button><button type="button" class="btn btn-ghost" data-action="reject-receipt" data-id="${r.id}">Not receipts</button></div>
+    </form>`;
+  }
   const amount = r.amount_cents ?? x.amount_cents;
   return `<form class="receipt" data-receipt="${r.id}">
     <button type="button" class="thumb" data-action="view-receipt" data-path="${esc(r.storage_path)}">View photo</button>
@@ -757,6 +772,17 @@ function receiptReview(r) {
   </form>`;
 }
 
+/** Multi-receipt check form: total = sum of the amounts listed. */
+function syncMulti(f) {
+  if (!f) return;
+  const vals = [...f.querySelectorAll('.amt')].map((i) => (i.value.trim() ? parseMoney(i.value) : 0));
+  const bad = vals.some((v) => v === null);
+  const total = vals.reduce((t, v) => t + (v || 0), 0);
+  f.amount.value = bad || !total ? '' : (total / 100).toFixed(2);
+  f.querySelector('.amt-total').textContent = bad ? 'check amounts' : money(total);
+}
+document.addEventListener('input', (e) => { if (e.target.classList?.contains('amt')) syncMulti(e.target.closest('form')); });
+
 async function handleReceiptFiles(files) {
   const box = $('#uploadProgress');
   for (const file of files) {
@@ -765,7 +791,7 @@ async function handleReceiptFiles(files) {
       const sha256 = await sha256Hex(file);
       const blob = await compressImage(file);
       let ocr = null;
-      if (S.ocr) { row.textContent = `${file.name}: reading amounts…`; ocr = await readReceipt(blob); if (!ocr) row.textContent = `${file.name}: could not read automatically; check by hand`; }
+      if (S.ocr) { row.textContent = `${file.name}: reading the receipts…`; ocr = await readReceipt(await compressImage(file, { maxSide: 3200, quality: 0.92 })); if (!ocr) row.textContent = `${file.name}: could not read automatically; check by hand`; }
       row.textContent = `${file.name}: uploading…`;
       const item = { shiftId: S.shift.id, orgId: S.org.id, employeeId: S.me.id, blob, sha256, ocr };
       try {
@@ -774,7 +800,7 @@ async function handleReceiptFiles(files) {
         if (!res.duplicate && x?.amount_cents && !x.uncertain && x.kind !== 'settlement') {
           // Clear read: count it straight away (it can still be removed). Unclear ones wait for a check.
           const c = await rpc('confirm_receipt', { p_receipt: res.id, p_kind: 'transaction', p_amount_cents: x.amount_cents, p_is_refund: !!x.is_refund, p_provider: x.provider || null, p_txn_ref: x.txn_ref || null }).catch(() => null);
-          row.textContent = c && !c.duplicate ? `${file.name}: ${money(x.amount_cents)} added` : `${file.name}: uploaded, check the amount`;
+          row.textContent = c && !c.duplicate ? `${x.multi ? `${x.receipts.filter((y) => !y.declined).length} receipts read, ` : ''}${money(x.amount_cents)} added` : `${file.name}: uploaded, check the amount`;
         } else row.textContent = res.duplicate ? `${file.name}: already uploaded before (duplicate ignored)` : `${file.name}: uploaded, check the amount`;
       } catch (e) {
         if (!e.offline) throw e;
@@ -829,16 +855,16 @@ async function renderClose() {
   if (ledger || agg) E.units = Object.fromEntries(S.products.map((p) => [p.code, r?.units?.[p.code] ?? 0])); // recorded sales: always the live counts
   const st = S.stations.find((x) => x.id === E.station);
   const rcptRow = (p) => { const rc = receipts.find((x) => x.id === p.receipt_id);
-    return `<li class="sale"><div><strong>${money(p.amount_cents)}</strong><span class="faint small">${rc ? `Receipt${rc.provider ? ` · ${esc(rc.provider)}` : ''}${rc.txn_ref ? ` · ref ${esc(rc.txn_ref)}` : ''}` : `No receipt · ${esc(p.note || '')}`}</span></div>
+    return `<li class="sale"><div><strong>${money(p.amount_cents)}</strong><span class="faint small">${rc ? (rc.extraction?.multi ? `${(rc.extraction.receipts || []).filter((y) => !y.declined).length} receipts in one photo${(rc.extraction.receipts || []).length ? `: ${rc.extraction.receipts.filter((y) => !y.declined && y.amount_cents).map((y) => moneyShort(y.amount_cents)).join(' + ')}` : ''}` : `Receipt${rc.provider ? ` · ${esc(rc.provider)}` : ''}${rc.txn_ref ? ` · ref ${esc(rc.txn_ref)}` : ''}`) : `No receipt · ${esc(p.note || '')}`}</span></div>
       <div class="sale-right">${rc ? `<button class="btn btn-sm btn-ghost" data-action="view-receipt" data-path="${esc(rc.storage_path)}">Photo</button>` : ''}<button class="btn btn-sm btn-ghost" data-action="void-payment" data-id="${p.id}" aria-label="Remove ${money(p.amount_cents)}">Remove</button></div></li>`; };
   const cardBox = `<div class="cardbox">
-      <div class="row-between"><span class="field" style="margin:0">Card total</span><span class="faint small">${cardPays.length ? `${cardPays.length} receipt${cardPays.length === 1 ? '' : 's'}` : 'add your EFTPOS receipts'}</span></div>
+      <div class="row-between"><span class="field" style="margin:0">Card total</span><span class="faint small">${cardPays.length ? `${cardPays.length} photo${cardPays.length === 1 ? '' : 's'}` : 'one photo of all your EFTPOS receipts'}</span></div>
       <strong class="cb-total" id="cardTotal">${money(cardTotal)}</strong>
       ${cardPays.length ? `<ul class="list">${cardPays.map(rcptRow).join('')}</ul>` : ''}
-      ${toCheck.length ? `<div class="stack"><p class="flag warn">Check ${toCheck.length === 1 ? 'this receipt' : `these ${toCheck.length} receipts`}: the amount couldn't be read for sure.</p>${toCheck.map(receiptReview).join('')}</div>` : ''}
+      ${toCheck.length ? `<div class="stack">${toCheck.map(receiptReview).join('')}</div>` : ''}
       ${queued.length ? `<p class="flag warn">${queued.length} photo(s) waiting for signal to upload.</p>` : ''}
       <div id="uploadProgress" class="stack"></div>
-      <div class="btn-row"><label class="btn file-btn">+ Add receipt photos<input id="eodReceipts" type="file" accept="image/*" multiple hidden></label>
+      <div class="btn-row"><label class="btn btn-accent file-btn">Photo of receipts<input id="eodReceipts" type="file" accept="image/*" multiple hidden></label>
         <button type="button" class="btn btn-ghost" data-action="eod-manual-card">No receipt?</button></div>
     </div>`;
   root.innerHTML = `
@@ -903,6 +929,7 @@ async function renderClose() {
   E.paint = paint;
   root.querySelectorAll('.counter-val, #eodCash').forEach((i) => { i.oninput = paint; i.onfocus = () => i.select(); });
   const rf = $('#eodReceipts'); if (rf) rf.onchange = () => handleReceiptFiles([...rf.files]);
+  root.querySelectorAll('form.receipt.multi').forEach(syncMulti);
   paint();
   if (!E.confirmed) checkWhere();
   const ff = $('#floatForm');
@@ -1666,6 +1693,8 @@ view.addEventListener('click', async (e) => {
       case 'eod-use-map': { const sid = await saveMapServo(S.osmChoices[0]); S.eod.station = sid; S.eod.confirmed = true; renderClose(); toast('Station saved and updated', 'good'); break; }
       case 'eod-inc': case 'eod-dec': { const i = view.querySelector(`.counter-val[data-code="${el.dataset.code}"]`); i.value = Math.max(0, Math.min(1000, (parseInt(i.value, 10) || 0) + (a === 'eod-inc' ? 1 : -1))); S.eod.paint(); i.classList.remove('bump'); void i.offsetWidth; i.classList.add('bump'); break; }
       case 'eod-close': await submitEod(true); break;
+      case 'amt-add': { const box = el.closest('form').querySelector('.amts'); box.insertAdjacentHTML('beforeend', '<div class="amt-row unclear"><input class="amt" inputmode="decimal" placeholder="0.00" aria-label="Receipt amount"><span class="faint small">added by you</span><button type="button" class="btn btn-sm btn-ghost" data-action="amt-del">Remove</button></div>'); box.lastElementChild.querySelector('input').focus(); syncMulti(el.closest('form')); break; }
+      case 'amt-del': { const f = el.closest('form'); el.closest('.amt-row').remove(); syncMulti(f); break; }
       case 'eod-manual-card': {
         const amt = await ask('Card payment without a receipt: how much?', { ok: 'Next', input: '0.00' }); if (amt === null) break;
         const c = parseMoney(amt); if (!c) { toast('Enter an amount like 25 or 25.50', 'bad'); break; }

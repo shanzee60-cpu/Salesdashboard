@@ -102,15 +102,99 @@ function loadTesseract() {
   return tesseractPromise;
 }
 
-/** Runs OCR on the device. Resolves null (never throws) when OCR is unavailable. */
-export async function readReceipt(blob, { timeoutMs = 45000 } = {}) {
+// ---------------------------------------------------------------- several receipts in one photo (pure; unit tested)
+const SKIP = /SUB\s?TOTAL|TIP|CASH ?OUT|SURCHARGE|BALANCE|CHANGE|TAX|GST|DISCOUNT/i;
+const KEYED = /\b(TOTAL|PURCHASE|AMOUNT|AMT|SALE|AUD)\b/i;
+const END = /APPROVED|ACCEPTED|DECLINED|CANCELLED|CUSTOMER COPY|MERCHANT COPY|CARDHOLDER COPY|THANK ?YOU|PLEASE RETAIN|RETAIN THIS/i;
+const amountsIn = (line) => [...line.matchAll(MONEY)].map((m) => Number(m[2].replace(/,/g, '')) * 100 + Number(m[3])).filter((c) => c > 0 && c < 1000000);
+
+/**
+ * Split OCR output of a photo holding several EFTPOS receipts into one amount per receipt.
+ * `blocks` are the reader's layout blocks (each a list of lines); when absent, the text is one block.
+ * A receipt is a run of lines up to an APPROVED / COPY / THANK YOU line. Its amount is the TOTAL line
+ * (which includes any surcharge), otherwise its single PURCHASE/AMOUNT figure. Nothing is guessed:
+ * a receipt with no clear total, or without "approved", marks the photo as needing a check.
+ */
+export function parseReceiptsPhoto({ text = '', blocks = null } = {}) {
+  const groups = (blocks && blocks.length ? blocks : [String(text).split(/\r?\n/)]).map((b) => b.map((l) => String(l).trim()).filter(Boolean));
+  const units = [];
+  const fresh = () => ({ lines: [], total: [], keyed: [], approved: false, declined: false, refund: false, ref: null });
+  let cur = fresh();
+  const close = () => { if (cur.keyed.length || cur.total.length) units.push(cur); cur = fresh(); };
+  for (const g of groups) {
+    for (const line of g) {
+      const amts = amountsIn(line);
+      const keyedLine = amts.length && KEYED.test(line) && !SKIP.test(line);
+      // a second sale starting before this one was closed off: start a new receipt
+      if (keyedLine && cur.approved && (cur.keyed.length || cur.total.length)) close();
+      cur.lines.push(line);
+      if (keyedLine) { if (/\bTOTAL\b/i.test(line)) cur.total.push(...amts); else cur.keyed.push(...amts); }
+      if (/APPROVED|ACCEPTED|TRANSACTION SUCCESSFUL/i.test(line)) cur.approved = true;
+      if (/DECLINED|CANCELLED|NOT APPROVED/i.test(line)) cur.declined = true;
+      if (/\bREFUND\b|\bRETURN\b/i.test(line)) cur.refund = true;
+      const ref = line.match(/\b(?:REF(?:ERENCE)?|RRN|TXN(?: ?ID)?|INV(?:OICE)?)\b[\s#:.-]*([A-Z0-9-]{4,})/i);
+      if (ref) cur.ref = ref[1].toUpperCase();
+      if (END.test(line) && (cur.keyed.length || cur.total.length)) {
+        // let a trailing "APPROVED"-style line pair with what came before, then end the receipt
+        if (!/COPY|THANK|RETAIN/i.test(line)) continue;
+        close();
+      }
+    }
+    close();
+  }
+  // merge units that are the same receipt seen twice (same reference)
+  const seen = new Set(); const receipts = [];
+  for (const u of units) {
+    const totals = [...new Set(u.total)]; const keyed = [...new Set(u.keyed)];
+    let amount = null; let unclear = false;
+    if (totals.length === 1) amount = totals[0];
+    else if (totals.length > 1) { amount = Math.max(...totals); unclear = true; }
+    else if (keyed.length === 1) amount = keyed[0];
+    else if (keyed.length > 1) { amount = Math.max(...keyed); unclear = true; }
+    if (u.ref && seen.has(u.ref)) continue;
+    if (u.ref) seen.add(u.ref);
+    receipts.push({ amount_cents: amount, refund: u.refund, approved: u.approved, declined: u.declined, txn_ref: u.ref,
+      clear: amount !== null && !unclear && u.approved && !u.declined });
+  }
+  const counted = receipts.filter((r) => !r.declined && r.amount_cents);
+  const total = counted.reduce((t, r) => t + (r.refund ? -r.amount_cents : r.amount_cents), 0);
+  const uncertain = !receipts.length || receipts.some((r) => !r.clear && !r.declined);
+  return {
+    multi: true, receipts, amount_cents: receipts.length ? total : null, kind: receipts.length ? 'transaction' : 'unknown',
+    uncertain, is_refund: false, txn_ref: null, provider: null,
+    notes: [
+      !receipts.length ? 'No receipt totals found in the photo. Type them in.' : null,
+      receipts.some((r) => r.declined) ? 'A declined receipt was left out.' : null,
+      receipts.some((r) => !r.clear && !r.declined) ? 'Some amounts could not be read for sure. Check them.' : null,
+    ].filter(Boolean),
+  };
+}
+
+/**
+ * Runs OCR on the device on a photo that may hold several receipts. Resolves null (never throws) when OCR is unavailable.
+ * Uses the reader's layout blocks so receipts lying side by side are not mixed line by line.
+ */
+export async function readReceipt(blob, { timeoutMs = 60000 } = {}) {
+  let worker = null;
   try {
     const T = await loadTesseract();
-    const job = T.recognize(blob, 'eng');
+    const job = (async () => {
+      worker = await T.createWorker('eng');
+      await worker.setParameters({ tessedit_pageseg_mode: '3', preserve_interword_spaces: '1' });
+      return worker.recognize(blob, {}, { text: true, blocks: true });
+    })();
     const res = await Promise.race([job, new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), timeoutMs))]);
-    const text = res?.data?.text || '';
-    return { text, confidence: Math.round(res?.data?.confidence ?? 0), extraction: parseReceiptText(text) };
+    const data = res?.data || {};
+    const text = data.text || '';
+    const blocks = (data.blocks || []).map((b) => (b.paragraphs || []).flatMap((p) => (p.lines || []).map((l) => l.text)));
+    const multi = parseReceiptsPhoto({ text, blocks });
+    // one clean receipt reads better with the single-receipt rules (keeps provider, date, settlement detection)
+    const single = parseReceiptText(text);
+    const extraction = multi.receipts.length <= 1 && (single.kind === 'settlement' || !multi.receipts.length) ? single : multi;
+    return { text, confidence: Math.round(data.confidence ?? 0), extraction };
   } catch {
     return null;
+  } finally {
+    worker?.terminate?.().catch?.(() => {});
   }
 }
