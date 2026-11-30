@@ -152,6 +152,25 @@ await step('imported invoice from months ago is in the week list and shows bottl
   await page.locator('.kpi', { hasText: 'Microfibre sold' }).first().getByText('3').waitFor();
   await noHScroll();
 });
+await step('tapping an invoice opens it over the list, without scrolling back up', async () => {
+  await page.locator('[data-action=invoice-sheet]').first().scrollIntoViewIfNeeded();
+  const y = await page.evaluate(() => window.scrollY);
+  await page.locator('[data-action=invoice-sheet]').first().click();
+  await page.locator('#sheet[open]').waitFor();
+  await page.locator('#sheet').getByText('Wakawax sold').waitFor();
+  assert.equal(await page.evaluate(() => window.scrollY), y, 'page did not jump');
+  await page.locator('#sheet').getByRole('button', { name: 'Close' }).click();
+  await page.waitForFunction(() => !document.querySelector('#sheet').open);
+});
+await step('header hides when scrolling down and comes back when scrolling up', async () => {
+  await page.evaluate(() => { document.body.style.minHeight = '4000px'; });
+  await page.mouse.wheel(0, 900); await page.waitForTimeout(250);
+  await page.mouse.wheel(0, 900); await page.waitForTimeout(250);
+  assert.ok(await page.evaluate(() => document.querySelector('.topbar').classList.contains('hide')), 'hidden on the way down');
+  await page.mouse.wheel(0, -300); await page.waitForTimeout(250);
+  assert.ok(!(await page.evaluate(() => document.querySelector('.topbar').classList.contains('hide'))), 'back on the way up');
+  await page.evaluate(() => { document.body.style.minHeight = ''; window.scrollTo(0, 0); });
+});
 await step('shift detail sheet scrolls when its content is taller than the screen', async () => {
   const ov = await page.evaluate(() => getComputedStyle(document.querySelector('#sheet')).overflowY);
   assert.equal(ov, 'auto');

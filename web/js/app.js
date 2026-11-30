@@ -1,5 +1,5 @@
 import { supabase, rpc, select, write, flushOutbox, outboxItems, onOutboxChange, uuid,
-  uploadReceipt, queueUpload, dropUpload, pendingUploads, signedUrl, uploadInvoicePdf } from './api.js';
+  uploadReceipt, queueUpload, dropUpload, pendingUploads, signedUrl, signedUrls, uploadImage, uploadInvoicePdf } from './api.js';
 import { money, moneyShort, signedMoney, parseMoney, todayKey, addDays, periodEnd, periodStart, dayLabel, longDate,
   invoiceDate, timeOf, esc } from './util.js';
 import { sha256Hex, compressImage, readReceipt } from './receipts.js';
@@ -72,6 +72,21 @@ async function loadBase() {
   ]);
   const assigned = await select('employee_stations', (q) => q.eq('employee_id', S.me.id));
   S.myStations = assigned.length ? S.stations.filter((s) => assigned.some((a) => a.station_id === s.id)) : S.stations;
+  await loadAvatar();
+}
+
+async function loadAvatar() {
+  S.avatarUrl = S.me?.avatar_path ? await signedUrl('avatars', S.me.avatar_path, 3600).catch(() => null) : null;
+  renderAvatar();
+}
+const initials = (name = '') => name.split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0].toUpperCase()).join('') || '?';
+function avatarHtml(cls = 'avatar') {
+  return S.avatarUrl ? `<img class="${cls}" src="${esc(S.avatarUrl)}" alt="">` : `<span class="${cls}">${esc(initials(S.me?.full_name))}</span>`;
+}
+function renderAvatar() {
+  const el = $('#meAvatar');
+  if (!el || !S.me) return;
+  el.outerHTML = S.avatarUrl ? `<img id="meAvatar" class="avatar" src="${esc(S.avatarUrl)}" alt="">` : `<span id="meAvatar" class="avatar" aria-hidden="true">${esc(initials(S.me.full_name))}</span>`;
 }
 
 async function loadShift() {
@@ -99,6 +114,65 @@ async function loadNotifications() {
 function setNav(route) {
   document.querySelectorAll('.tabbar a').forEach((a) => a.setAttribute('aria-current', a.dataset.route === route ? 'page' : 'false'));
   $('#teamTab').hidden = !isManager();
+}
+
+// Header hides while scrolling down and slides back on the way up; the tab bar tucks in slightly.
+{
+  let lastY = window.scrollY; let ticking = false;
+  const bar = document.querySelector('.topbar'); const tabs = document.querySelector('.tabbar');
+  window.addEventListener('scroll', () => {
+    if (ticking) return; ticking = true;
+    requestAnimationFrame(() => {
+      const y = Math.max(0, window.scrollY); const dy = y - lastY;
+      bar.classList.toggle('scrolled', y > 4);
+      if (dy > 6 && y > 90) { bar.classList.add('hide'); tabs.classList.add('compact'); }
+      else if (dy < -6 || y < 40) { bar.classList.remove('hide'); tabs.classList.remove('compact'); }
+      if (Math.abs(dy) > 6) lastY = y;
+      ticking = false;
+    });
+  }, { passive: true });
+}
+function showHeader() { document.querySelector('.topbar').classList.remove('hide'); document.querySelector('.tabbar').classList.remove('compact'); }
+
+// Items fade up as they scroll into view.
+const revealer = 'IntersectionObserver' in window ? new IntersectionObserver((entries) => {
+  for (const en of entries) if (en.isIntersecting) { en.target.classList.add('in'); revealer.unobserve(en.target); }
+}, { rootMargin: '0px 0px -24px 0px' }) : null;
+function reveal(root = view) {
+  if (!revealer) return;
+  root.querySelectorAll('.reveal-list > li').forEach((li, i) => { li.classList.add('reveal'); li.style.setProperty('--d', String(i % 8)); revealer.observe(li); });
+}
+
+// Bottom sheet: slides up, swipe down (or tap outside / Close / Esc) to dismiss.
+function openSheet(html) {
+  const d = $('#sheet');
+  $('#sheetBody').innerHTML = `<div class="sheet-grip" aria-hidden="true"></div>${html}`;
+  d.classList.remove('closing'); d.style.transform = '';
+  if (!d.open) d.showModal();
+  d.scrollTop = 0;
+}
+function closeSheet() {
+  const d = $('#sheet');
+  if (!d.open || d.classList.contains('closing')) return;
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) { d.close(); return; }
+  d.style.transform = ''; d.classList.add('closing');
+  setTimeout(() => { d.close(); d.classList.remove('closing'); }, 250);
+}
+{
+  const d = $('#sheet');
+  d.addEventListener('cancel', (e) => { e.preventDefault(); closeSheet(); });
+  $('#sheetClose').addEventListener('submit', (e) => { e.preventDefault(); closeSheet(); });
+  let y0 = null; let dy = 0;
+  d.addEventListener('touchstart', (e) => { y0 = d.scrollTop <= 0 || e.target.closest('.sheet-grip') ? e.touches[0].clientY : null; dy = 0; }, { passive: true });
+  d.addEventListener('touchmove', (e) => {
+    if (y0 === null) return; dy = e.touches[0].clientY - y0;
+    if (dy > 0) { d.style.transition = 'none'; d.style.transform = `translateY(${dy}px)`; }
+  }, { passive: true });
+  d.addEventListener('touchend', () => {
+    if (y0 === null) return; d.style.transition = '';
+    if (dy > 110) closeSheet(); else d.style.transform = '';
+    y0 = null;
+  });
 }
 
 function renderSyncState() {
@@ -511,7 +585,7 @@ async function renderHistory() {
   view.innerHTML = `
     ${missing.length ? `<section class="card"><h2>Days with no record</h2><p class="muted small">Every day needs a shift or a day off before the week can be invoiced.</p>
       <ul class="list">${missing.map((k) => `<li class="sale"><span>${longDate(k)}</span><button class="btn btn-sm" data-action="mark-off" data-date="${k}">Day off</button></li>`).join('')}</ul></section>` : ''}
-    <section class="card"><h2>History</h2><ul class="list">${shifts.map((s) => {
+    <section class="card"><h2>History</h2><ul class="list reveal-list">${shifts.map((s) => {
       const snap = snaps.find((x) => x.shift_id === s.id); const job = jobs.find((j) => j.shift_id === s.id);
       return `<li class="sale" data-action="shift-detail" data-id="${s.id}" tabindex="0" role="button">
         <div><strong>${dayLabel(s.business_date)}</strong><span class="muted small">${s.status === 'day_off' ? 'Day off' : s.status === 'open' ? 'Open' : `${Object.entries(snap?.units || {}).map(([k, v]) => `${v} ${k}`).join(' · ')}${s.legacy ? ' · imported' : ''}`}</span></div>
@@ -524,15 +598,13 @@ async function shiftDetail(id) {
   const [s] = await select('shifts', (q) => q.eq('id', id));
   const r = s.status === 'day_off' ? null : await rpc('compute_reconciliation', { p_shift: id });
   const corr = await select('correction_requests', (q) => q.eq('shift_id', id).order('created_at', { ascending: false }));
-  const d = $('#sheet');
-  $('#sheetBody').innerHTML = `<h2>${longDate(s.business_date)}</h2>${reconSummary(r)}
+  openSheet(`<h2>${longDate(s.business_date)}</h2>${reconSummary(r)}
     ${corr.map((c) => `<p class="flag ${c.status === 'open' ? 'warn' : 'info'}">Correction ${c.status}: ${esc(c.message)}</p>`).join('')}
     ${s.legacy ? '<p class="muted small">Imported from the earlier sales log.</p>' : `
     <form id="corrForm" class="stack"><label class="field">Something wrong? Ask for a correction<textarea name="msg" rows="2" placeholder="What needs changing"></textarea></label><button class="btn">Send request</button></form>
-    ${isManager() && s.status === 'closed' ? `<button class="btn btn-ghost" data-action="reopen" data-id="${s.id}">Reopen shift (manager)</button>` : ''}`}`;
-  d.showModal();
+    ${isManager() && s.status === 'closed' ? `<button class="btn btn-ghost" data-action="reopen" data-id="${s.id}">Reopen shift (manager)</button>` : ''}`}`);
   const f = $('#corrForm');
-  if (f) f.onsubmit = async (e) => { e.preventDefault(); try { await rpc('request_correction', { p_shift: id, p_message: f.msg.value }); toast('Request sent to your manager', 'good'); d.close(); } catch (err) { fail(err); } };
+  if (f) f.onsubmit = async (e) => { e.preventDefault(); try { await rpc('request_correction', { p_shift: id, p_message: f.msg.value }); toast('Request sent to your manager', 'good'); closeSheet(); } catch (err) { fail(err); } };
 }
 
 // ---------------------------------------------------------------- INVOICES
@@ -577,6 +649,7 @@ async function renderInvoices(selectedEnd) {
   const snaps = shifts.length ? await select('reconciliation_snapshots', (q) => q.in('shift_id', shifts.map((x) => x.id)).order('created_at', { ascending: false })) : [];
   const b = invBottles(lines);
   const issued = live.filter((i) => i.status !== 'draft');
+  const thumbs = await signedUrls('invoices', issued.map((i) => i.photo_path).filter(Boolean)).catch(() => ({}));
   const all = issued.reduce((t, i) => { const x = invBottles(linesOf(i.id)); t.ww += x.ww; t.mf += x.mf; t.total += i.total_cents; return t; }, { ww: 0, mf: 0, total: 0 });
   const days = shifts.map((sh) => {
     const sn = snaps.find((x) => x.shift_id === sh.id);
@@ -605,8 +678,10 @@ async function renderInvoices(selectedEnd) {
       </div></section>
     <section class="card"><h2>All invoices</h2>
       ${issued.length ? `<div class="kpis">${kpi('Invoices', issued.length)}${kpi('Total billed', money(all.total))}${kpi('Wakawax sold', all.ww, 'bottles')}${kpi('Microfibre sold', all.mf, 'cloths')}</div>` : ''}
-      <ul class="list">${issued.map((i) => { const x = invBottles(linesOf(i.id)); return `<li class="sale" data-action="pick-week" data-end="${i.period_end}" role="button" tabindex="0">
-      <div><strong>${invLabel(i)}${i.revision > 1 ? ` (rev ${i.revision})` : ''}</strong><span class="muted small">${i.imported ? longDate(i.issue_date) : `w/e ${dayLabel(i.period_end)}`} · ${x.ww} WW · ${x.mf} MF · ${i.status}</span></div><span>${money(i.total_cents)}</span></li>`; }).join('') || '<li class="empty">None issued yet.</li>'}</ul></section>`;
+      <ul class="list reveal-list">${issued.map((i) => { const x = invBottles(linesOf(i.id)); return `<li class="sale" data-action="invoice-sheet" data-id="${i.id}" role="button" tabindex="0">
+      <div class="inv-row">${i.photo_path && thumbs[i.photo_path] ? `<img class="inv-thumb" src="${esc(thumbs[i.photo_path])}" alt="" loading="lazy">` : ''}
+      <div><strong>${invLabel(i)}${i.revision > 1 ? ` (rev ${i.revision})` : ''}</strong><span class="muted small">${i.imported ? longDate(i.issue_date) : `w/e ${dayLabel(i.period_end)}`} · ${x.ww} WW · ${x.mf} MF · ${i.status}</span></div></div><span class="sale-right">${money(i.total_cents)}</span></li>`; }).join('') || '<li class="empty">None issued yet.</li>'}</ul></section>`;
+  reveal();
   $('#weekPick').onchange = (e) => renderInvoices(e.target.value);
   const f = $('#incForm');
   if (f) f.onsubmit = async (e) => {
@@ -615,6 +690,29 @@ async function renderInvoices(selectedEnd) {
     if (c === null) return toast('Enter the incentive ($0 if none)', 'bad');
     try { await rpc('add_weekly_adjustment', { p_period_end: end, p_kind: 'incentive', p_amount_cents: c }); await rpc('generate_invoice', { p_period_end: end }); renderInvoices(end); toast('Incentive saved', 'good'); } catch (err) { fail(err); }
   };
+}
+
+/** Tap an invoice: it opens over the list (no scrolling back up) with the original photo and its numbers. */
+async function invoiceSheet(id) {
+  const [[inv], lines] = await Promise.all([select('invoices', (q) => q.eq('id', id)), select('invoice_lines', (q) => q.eq('invoice_id', id).order('position'))]);
+  if (!inv) return;
+  const photo = inv.photo_path ? await signedUrl('invoices', inv.photo_path, 900).catch(() => null) : null;
+  const b = invBottles(lines);
+  openSheet(`
+    <div class="row-between"><h2>${invLabel(inv)}${inv.revision > 1 ? ` · rev ${inv.revision}` : ''}</h2>
+      <span class="chip ${inv.status === 'paid' ? 'good' : inv.status === 'draft' ? '' : 'warn'}">${inv.status}</span></div>
+    <p class="muted small" style="margin:-6px 0 0">${inv.issue_date ? invoiceDate(inv.issue_date) : ''} · ${dayLabel(inv.period_start)} – ${dayLabel(inv.period_end)}</p>
+    ${photo ? `<div class="photo-wrap"><img class="inv-photo" src="${esc(photo)}" alt="Photo of invoice ${esc(invLabel(inv))}" data-action="zoom-photo"></div>
+      <a class="link small" href="${esc(photo)}" target="_blank" rel="noopener">Open full size</a>`
+      : `<p class="notice">No photo on this invoice yet.</p>`}
+    <div class="kpis">${kpi('Wakawax sold', b.ww, 'bottles')}${kpi('Microfibre sold', b.mf, 'cloths')}${kpi('Extras', money(b.extras))}${kpi('Incentives', money(b.incentive))}</div>
+    <div class="table-wrap"><table><thead><tr><th>Item</th><th>Qty</th><th>Rate</th><th>Amount</th></tr></thead><tbody>
+      ${lines.map((l) => `<tr><th>${esc(l.item)}</th><td>${l.qty}</td><td>${money(l.rate_cents)}</td><td class="${l.amount_cents < 0 ? 'down' : ''}">${money(l.amount_cents)}</td></tr>`).join('')}</tbody>
+      <tfoot><tr><th>Total</th><td></td><td></td><td>${money(inv.total_cents)}</td></tr></tfoot></table></div>
+    <div class="btn-row">
+      ${inv.status !== 'draft' ? `<button class="btn btn-primary" data-action="pdf-invoice" data-id="${inv.id}">Download PDF</button>` : ''}
+      <label class="btn file-btn">${photo ? 'Replace photo' : 'Add photo'}<input type="file" accept="image/*" data-action="invoice-photo" data-id="${inv.id}" hidden></label>
+    </div>`);
 }
 
 async function downloadInvoice(id) {
@@ -667,12 +765,23 @@ async function renderTeam(range = 'week', employee = '', station = '') {
 }
 
 // ---------------------------------------------------------------- SETTINGS & ADMIN
+/** Centre-crop a photo to a square JPEG (profile photos). */
+async function squareImage(file, size) {
+  const bmp = await createImageBitmap(file);
+  const side = Math.min(bmp.width, bmp.height);
+  const c = document.createElement('canvas'); c.width = size; c.height = size;
+  c.getContext('2d').drawImage(bmp, (bmp.width - side) / 2, (bmp.height - side) / 2, side, side, 0, 0, size, size);
+  return new Promise((res, rej) => c.toBlob((b) => (b ? res(b) : rej(new Error('Could not read that photo'))), 'image/jpeg', 0.86));
+}
+
 async function renderSettings() {
   const [profile] = await select('invoice_profiles', (q) => q.eq('employee_id', S.me.id));
   const p = profile || {};
   const stock = S.org.inventory_enabled ? await rpc('stock_levels', {}).catch(() => []) : null;
   view.innerHTML = `
-    <section class="card"><h2>${esc(S.me.full_name)}</h2><p class="muted small">${esc(S.me.invite_email)} · ${S.me.role}</p>
+    <section class="card"><div class="profile">
+        <label class="photo-btn" aria-label="Change profile photo">${avatarHtml('avatar lg')}<input id="avatarInput" type="file" accept="image/*" hidden></label>
+        <div><h2>${esc(S.me.full_name)}</h2><span class="muted small">${esc(S.me.invite_email)}</span><span class="chip good" style="justify-self:start">${S.me.role}</span></div></div>
       <div class="btn-row"><button class="btn" data-action="sign-out">Sign out</button>${isAdmin() ? '<a class="btn" href="#admin">Admin</a>' : ''}</div></section>
     ${stock ? `<section class="card"><h2>My stock</h2><ul class="list">${stock.map((s) => `<li class="sale"><span>${esc(s.product_name)}</span><strong>${s.on_hand}</strong></li>`).join('')}</ul>
       <form id="stockForm" class="stack"><div class="row-2"><select name="product">${S.products.map((p2) => `<option value="${p2.code}">${esc(p2.name)}</option>`).join('')}</select>
@@ -689,6 +798,16 @@ async function renderSettings() {
         <label class="field">Payment terms (days)<input name="terms" inputmode="numeric" value="${esc(p.payment_terms_days || 7)}"></label></div>
         <label class="check"><input type="checkbox" name="gst" ${p.gst_registered ? 'checked' : ''}> Registered for GST (adds 10%)</label>
         <button class="btn btn-primary">Save details</button></form></section>`;
+  $('#avatarInput').onchange = async (e) => {
+    const file = e.target.files?.[0]; if (!file) return;
+    try {
+      toast('Uploading photo…');
+      const blob = await squareImage(file, 512);
+      const path = await uploadImage({ bucket: 'avatars', orgId: S.org.id, employeeId: S.me.id, folder: 'avatar', name: 'me', blob });
+      await rpc('set_my_avatar', { p_path: path });
+      S.me.avatar_path = path; await loadAvatar(); renderSettings(); toast('Profile photo updated', 'good');
+    } catch (err) { fail(err); }
+  };
   $('#profileForm').onsubmit = async (e) => {
     e.preventDefault(); const f = e.target;
     try {
@@ -851,6 +970,7 @@ view.addEventListener('click', async (e) => {
       case 'revise-invoice': { const why = await ask('Correct this invoice? It will be voided and a new revision drafted.', { ok: 'Correct', input: 'What is wrong' }); if (!why) break;
         await rpc('revise_invoice', { p_invoice: id, p_reason: why }); renderInvoices(); break; }
       case 'pick-week': await renderInvoices(el.dataset.end); window.scrollTo({ top: 0, behavior: 'smooth' }); break;
+      case 'invoice-sheet': await invoiceSheet(id); break;
       case 'team-range': { const t = JSON.parse(view.dataset.team || '{}'); renderTeam(el.dataset.range, t.employee || '', t.station || ''); break; }
       case 'corr': await rpc('resolve_correction', { p_request: id, p_approve: !!el.dataset.ok, p_note: null }); renderTeam(); break;
       case 'assign': await rpc('set_station_assignment', { p_employee: el.dataset.emp, p_station: el.dataset.st, p_assigned: el.checked }); break;
@@ -864,12 +984,37 @@ view.addEventListener('click', async (e) => {
   } catch (err) { fail(err); }
 });
 $('#sheet').addEventListener('click', async (e) => {
-  const el = e.target.closest('[data-action="reopen"]');
-  if (e.target === $('#sheet')) $('#sheet').close();
+  if (e.target === $('#sheet')) { const r = $('#sheet').getBoundingClientRect(); if (e.clientY < r.top || e.clientX < r.left || e.clientX > r.right) closeSheet(); return; }
+  const el = e.target.closest('[data-action]');
   if (!el) return;
-  const why = await ask('Reopen this shift so it can be corrected?', { ok: 'Reopen', input: 'Reason' });
-  if (!why) return;
-  try { await rpc('reopen_shift', { p_shift: el.dataset.id, p_reason: why }); $('#sheet').close(); toast('Reopened'); await loadShift(); route(); } catch (err) { fail(err); }
+  try {
+    switch (el.dataset.action) {
+      case 'zoom-photo': {
+        const r = el.getBoundingClientRect();
+        el.style.setProperty('--zx', `${((e.clientX - r.left) / r.width) * 100}%`); el.style.setProperty('--zy', `${((e.clientY - r.top) / r.height) * 100}%`);
+        el.classList.toggle('zoom'); break; }
+      case 'pdf-invoice': await downloadInvoice(el.dataset.id); break;
+      case 'reopen': {
+        const why = await ask('Reopen this shift so it can be corrected?', { ok: 'Reopen', input: 'Reason' });
+        if (!why) break;
+        await rpc('reopen_shift', { p_shift: el.dataset.id, p_reason: why }); closeSheet(); toast('Reopened'); await loadShift(); route(); break; }
+      default: break;
+    }
+  } catch (err) { fail(err); }
+});
+$('#sheet').addEventListener('change', async (e) => {
+  const input = e.target.closest('[data-action="invoice-photo"]');
+  if (!input?.files?.[0]) return;
+  try {
+    const [inv] = await select('invoices', (q) => q.eq('id', input.dataset.id));
+    toast('Uploading photo…');
+    const blob = await compressImage(input.files[0], { maxSide: 1800, quality: 0.82 });
+    // Stored in the invoice owner's folder; only they (or an admin acting as them) can add it.
+    const path = await uploadImage({ bucket: 'invoices', orgId: S.org.id, employeeId: inv.employee_id, folder: 'photos', name: inv.id, blob });
+    await rpc('set_invoice_photo', { p_invoice: inv.id, p_path: path });
+    toast('Photo added', 'good'); await invoiceSheet(inv.id);
+    if ((location.hash.slice(1) || 'home').startsWith('invoices')) renderInvoices(inv.period_end);
+  } catch (err) { fail(err); }
 });
 
 // ---------------------------------------------------------------- router & boot
@@ -886,7 +1031,17 @@ async function route() {
   document.body.classList.remove('signed-out');
   setNav(name);
   const fn = ROUTES[name] || renderHome;
+  const changed = route.last !== name; route.last = name;
+  if (changed) { showHeader(); window.scrollTo(0, 0); }
+  const skel = setTimeout(() => { view.innerHTML = '<div class="skel tall"></div><div class="skel"></div><div class="skel short"></div>'; }, 140);
   try { await fn(); } catch (e) { view.innerHTML = `<section class="card"><h2>Something went wrong</h2><p class="flag bad">${esc(e.message)}</p><button class="btn" data-action="reload">Reload</button></section>`; }
+  clearTimeout(skel);
+  if (changed) {
+    [...view.children].forEach((c, i) => c.style.setProperty('--i', String(Math.min(i, 6))));
+    view.classList.remove('enter'); void view.offsetWidth; view.classList.add('enter');
+    clearTimeout(route.t); route.t = setTimeout(() => view.classList.remove('enter'), 900);
+  }
+  reveal();
   view.focus({ preventScroll: true });
 }
 window.addEventListener('hashchange', route);

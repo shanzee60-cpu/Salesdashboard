@@ -151,6 +151,21 @@ export async function signedUrl(bucket, path, seconds = 300) {
   return r.data.signedUrl;
 }
 
+export async function signedUrls(bucket, paths, seconds = 3600) {
+  if (!paths.length) return {};
+  const r = await supabase.storage.from(bucket).createSignedUrls(paths, seconds);
+  if (r.error) throw friendly(r.error);
+  return Object.fromEntries((r.data || []).filter((x) => x.signedUrl).map((x) => [x.path, x.signedUrl]));
+}
+
+/** Upload an image into the signed-in person's own folder: <org>/<employee>/<folder>/<name>-<time>.jpg */
+export async function uploadImage({ bucket, orgId, employeeId, folder, name, blob }) {
+  const path = `${orgId}/${employeeId}/${folder}/${name}-${Date.now()}.jpg`;
+  const up = await supabase.storage.from(bucket).upload(path, blob, { contentType: 'image/jpeg', upsert: false });
+  if (up.error) throw friendly(up.error);
+  return path;
+}
+
 export async function uploadInvoicePdf({ orgId, employeeId, invoiceId, number, blob }) {
   // A new file per export: storage policies allow adding files, never overwriting them.
   const path = `${orgId}/${employeeId}/invoices/${invoiceId}-${number}-${Date.now()}.pdf`;
