@@ -11,9 +11,12 @@ const { chromium } = createRequire(import.meta.url)('playwright');
 const ROOT = fileURLToPath(new URL('../../dist/web/', import.meta.url));
 const MOCK = readFileSync(fileURLToPath(new URL('./mock-supabase.js', import.meta.url)));
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.webmanifest': 'application/manifest+json', '.svg': 'image/svg+xml', '.png': 'image/png' };
+// Serve with the production headers (from /vercel.json) so CSP problems fail here, not in production.
+const PROD_HEADERS = Object.fromEntries(JSON.parse(readFileSync(fileURLToPath(new URL('../../vercel.json', import.meta.url)), 'utf8'))
+  .headers.find((h) => h.source === '/(.*)').headers.map((h) => [h.key, h.value]));
 const server = createServer((req, res) => {
   const p = new URL(req.url, 'http://x').pathname;
-  try { const body = readFileSync(join(ROOT, p === '/' ? 'index.html' : p)); res.writeHead(200, { 'content-type': TYPES[extname(p)] || 'text/html' }).end(body); }
+  try { const body = readFileSync(join(ROOT, p === '/' ? 'index.html' : p)); res.writeHead(200, { ...PROD_HEADERS, 'content-type': TYPES[extname(p)] || 'text/html' }).end(body); }
   catch { res.writeHead(404).end(); }
 }).listen(0);
 await new Promise((r) => server.on('listening', r));
@@ -26,6 +29,7 @@ await page.route('https://cdn.jsdelivr.net/npm/@supabase/**', (r) => r.fulfill({
 await page.route('https://cdn.jsdelivr.net/npm/tesseract.js**', (r) => r.fulfill({ body: '', contentType: 'text/javascript' }));
 const errors = [];
 page.on('pageerror', (e) => errors.push(e.message));
+page.on('console', (m) => { if (/Content Security Policy|Refused to/i.test(m.text())) errors.push(`CSP: ${m.text()}`); });
 page.on('dialog', (d) => { errors.push(`native dialog: ${d.message()}`); d.dismiss(); });
 const results = [];
 const step = async (name, fn) => { try { await fn(); results.push(`PASS  ${name}`); } catch (e) { results.push(`FAIL  ${name}  ${e.message.split('\n')[0]}`); } };

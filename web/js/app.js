@@ -36,6 +36,8 @@ function ask(message, { ok = 'Continue', danger = false, input = null } = {}) {
       done(input ? field.value.trim() : true);
     };
     $('#askCancel').onclick = () => done(input ? null : false);
+    // Enter in the text box = OK (no inline handlers: the CSP forbids them).
+    $('#askForm').onsubmit = (ev) => { ev.preventDefault(); $('#askOk').click(); };
     d.oncancel = () => done(input ? null : false);
     d.showModal();
     (input ? field : $('#askOk')).focus();
@@ -804,6 +806,7 @@ view.addEventListener('click', async (e) => {
       case 'verify-form': if (!(await ask('Only mark verified after a test shift produced the correct answers in the form\'s responses. Continue?'))) break;
         await rpc('admin_verify_form_config', { p_id: id }); renderAdmin(); toast('Form verified and switched on', 'good'); break;
       case 'sign-out': await supabase.auth.signOut(); break;
+      case 'reload': location.reload(); break;
       default: break;
     }
   } catch (err) { fail(err); }
@@ -831,7 +834,7 @@ async function route() {
   document.body.classList.remove('signed-out');
   setNav(name);
   const fn = ROUTES[name] || renderHome;
-  try { await fn(); } catch (e) { view.innerHTML = `<section class="card"><h2>Something went wrong</h2><p class="flag bad">${esc(e.message)}</p><button class="btn" onclick="location.reload()">Reload</button></section>`; }
+  try { await fn(); } catch (e) { view.innerHTML = `<section class="card"><h2>Something went wrong</h2><p class="flag bad">${esc(e.message)}</p><button class="btn" data-action="reload">Reload</button></section>`; }
   view.focus({ preventScroll: true });
 }
 window.addEventListener('hashchange', route);
