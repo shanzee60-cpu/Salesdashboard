@@ -38,6 +38,7 @@ function recon(shiftId) {
 }
 
 const RPC = {
+  add_station: (a) => { const s = { id: id(), org_id: ORG, name: a.p_name, region: a.p_region, address: a.p_address, lat: a.p_lat, lng: a.p_lng, active: true }; db.stations.push(s); return s.id; },
   start_shift: (a) => { const s = { id: id(), org_id: ORG, employee_id: ME, station_id: a.p_station, business_date: today, status: 'open', entry_mode: null,
     opened_at: new Date().toISOString(), closed_at: null, opening_float_cents: a.p_opening_float_cents || 0, closing_cash_count_cents: null, notes: null }; db.shifts.push(s); return s.id; },
   record_sale: (a) => {

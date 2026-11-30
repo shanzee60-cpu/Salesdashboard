@@ -49,6 +49,23 @@ await step('location picks the nearest station and lists nearby ones first', asy
   assert.equal(await page.locator('select[name=station]').inputValue(), 'st-1');
   assert.match(await page.locator('select[name=station] optgroup').first().getAttribute('label'), /Nearby/);
 });
+await step('add a servo of another brand where you are; it is then selected', async () => {
+  await page.getByRole('button', { name: /Servo not listed/ }).click();
+  await page.locator('#stationForm').waitFor();
+  await page.locator('[data-brand="BP"]').click();
+  await page.locator('#stationForm input[name=name]').pressSequentially('Kellyville');
+  await page.getByRole('button', { name: 'Save servo' }).click();
+  await page.locator('#toast').getByText('BP Kellyville added').waitFor();
+  await page.waitForFunction(() => !document.querySelector('#sheet').open); // the page is inert until the sheet has slid away
+  const [c] = await calls('add_station');
+  assert.equal(c.args.p_name, 'BP Kellyville');
+  assert.equal(c.args.p_region, 'NSW');
+  assert.ok(Math.abs(c.args.p_lat - -33.697) < 0.001, 'location saved');
+  await page.locator('#geoNote .geo-dot.on').waitFor();
+  await page.waitForFunction(() => document.querySelector('select[name=station] option:checked')?.textContent.startsWith('BP Kellyville'));
+  // put the original station back for the following steps
+  await page.selectOption('select[name=station]', 'st-1');
+});
 await step('start shift with station and float', async () => {
   await page.fill('input[name=float]', '50');
   await page.getByRole('button', { name: 'Start shift' }).click();

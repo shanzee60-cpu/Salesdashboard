@@ -274,7 +274,7 @@ function getPosition() {
   if (S.pos && Date.now() - S.pos.at < 5 * 60 * 1000) return Promise.resolve(S.pos);
   return new Promise((resolve, reject) => {
     if (!navigator.geolocation) return reject(new Error('unsupported'));
-    navigator.geolocation.getCurrentPosition((p) => { S.pos = { lat: p.coords.latitude, lng: p.coords.longitude, at: Date.now() }; resolve(S.pos); },
+    navigator.geolocation.getCurrentPosition((p) => { S.pos = { lat: p.coords.latitude, lng: p.coords.longitude, acc: p.coords.accuracy, at: Date.now() }; resolve(S.pos); },
       reject, { enableHighAccuracy: true, timeout: 10000, maximumAge: 60000 });
   });
 }
@@ -295,7 +295,7 @@ async function locateStations(form) {
     const n = top[0];
     note.innerHTML = n.km <= 2
       ? `<span class="geo-dot on"></span>You're at <strong>${esc(n.s.name)}</strong> (${kmLabel(n.km)})`
-      : `<span class="geo-dot on"></span>Nearest: <strong>${esc(n.s.name)}</strong>, ${kmLabel(n.km)} away. Change it if you're elsewhere.`;
+      : `<span class="geo-dot on"></span>Nearest saved servo: <strong>${esc(n.s.name)}</strong>, ${kmLabel(n.km)} away. Working somewhere else? <button type="button" class="link inline" data-action="add-station">Add this servo</button>`;
     sel.classList.add('flash');
   } catch (e) {
     if (!document.body.contains(note)) return;
@@ -303,6 +303,46 @@ async function locateStations(form) {
       ? 'Location is off for this app, so your last station is selected. <button type="button" class="link inline" data-action="geo-retry">Try again</button>'
       : 'Couldn\'t get your location. <button type="button" class="link inline" data-action="geo-retry">Try again</button>';
   }
+}
+
+const STATES = ['NSW', 'QLD', 'VIC', 'SA', 'ACT', 'WA', 'TAS', 'NT'];
+const BRANDS = ['Ampol', 'BP', 'Shell', '7-Eleven', 'Mobil', 'Caltex', 'United', 'Metro', 'Liberty', 'Pearl Energy', 'Coles Express', 'EG'];
+/** Add any servo (any brand) where you are now, so it's picked automatically next time. */
+async function addStationSheet() {
+  let here = null;
+  try { here = await getPosition(); } catch { /* saved without a location */ }
+  const nearest = here ? S.stations.filter((s) => s.lat != null).map((s) => ({ s, km: distanceKm(here, s) })).sort((a, b) => a.km - b.km)[0] : null;
+  const region = nearest?.s.region || S.stations.find((s) => s.id === lastStation())?.region || 'NSW';
+  openSheet(`<h2>Add a servo</h2>
+    <p class="muted small" style="margin:-6px 0 0">Any brand. Everyone in your team will see it in their list.</p>
+    <form id="stationForm" class="stack" autocomplete="off">
+      <div class="brand-chips" role="group" aria-label="Brand">${BRANDS.map((b) => `<button type="button" class="chip-btn" data-brand="${esc(b)}">${esc(b)}</button>`).join('')}</div>
+      <label class="field">Servo name<input name="name" required minlength="3" maxlength="80" placeholder="e.g. Ampol Rouse Hill"></label>
+      <div class="row-2"><label class="field">State<select name="region">${STATES.map((r) => `<option ${r === region ? 'selected' : ''}>${r}</option>`).join('')}</select></label>
+        <label class="field">Suburb or address<input name="address" placeholder="Optional"></label></div>
+      <p class="notice small">${here ? `📍 Your current location will be saved with it (accurate to about ${Math.max(5, Math.round(here.acc || 0))} m), so the app picks it automatically when you're here.`
+        : 'Location is off, so it will be saved without one. You can still pick it from the list.'}</p>
+      <button class="btn btn-primary btn-lg">Save servo</button>
+    </form>`);
+  const f = $('#stationForm');
+  f.querySelectorAll('[data-brand]').forEach((b) => { b.onclick = () => {
+    const cur = f.name.value.replace(new RegExp(`^(${BRANDS.map((x) => x.replace(/[-]/g, '\\-')).join('|')})\\s*`, 'i'), '');
+    f.name.value = `${b.dataset.brand} ${cur}`.trimEnd() + (cur ? '' : ' ');
+    f.querySelectorAll('[data-brand]').forEach((x) => x.classList.toggle('on', x === b));
+    f.name.focus();
+  }; });
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    const name = f.name.value.trim();
+    if (name.length < 3 || BRANDS.some((b) => b.toLowerCase() === name.toLowerCase())) { toast('Add the suburb too, e.g. "Ampol Rouse Hill"', 'bad'); f.name.focus(); return; }
+    const btn = f.querySelector('.btn-primary'); busy(btn, true);
+    try {
+      const id = await rpc('add_station', { p_name: name, p_region: f.region.value, p_address: f.address.value || null, p_lat: here?.lat ?? null, p_lng: here?.lng ?? null });
+      try { localStorage.setItem('ww.lastStation', id); } catch { /* private mode */ }
+      await loadBase(); closeSheet(); toast(`${name} added`, 'good');
+      if (!(location.hash.slice(1) || 'home').startsWith('home')) location.hash = '#home'; else renderHome();
+    } catch (err) { fail(err); } finally { busy(btn, false); }
+  };
 }
 
 function kpi(label, value, sub = '') { return `<div class="kpi"><span class="kpi-label">${label}</span><strong class="kpi-value">${value}</strong>${sub ? `<span class="kpi-sub">${sub}</span>` : ''}</div>`; }
@@ -320,6 +360,7 @@ async function renderHome() {
           ${S.myStations.length ? stationOptions(S.myStations, lastStation()) : '<option value="">No stations set up yet</option>'}
         </select></label>
         <p id="geoNote" class="geo-note" aria-live="polite"></p>
+        <button type="button" class="link add-servo" data-action="add-station">+ Servo not listed? Add it</button>
         <label class="field">Cash float at start<input name="float" inputmode="decimal" placeholder="0.00" autocomplete="off"></label>
         <button class="btn btn-primary btn-lg">Start shift</button>
       </form>
@@ -1015,6 +1056,7 @@ view.addEventListener('click', async (e) => {
         await rpc('revise_invoice', { p_invoice: id, p_reason: why }); renderInvoices(); break; }
       case 'pick-week': await renderInvoices(el.dataset.end); window.scrollTo({ top: 0, behavior: 'smooth' }); break;
       case 'invoice-sheet': await invoiceSheet(id); break;
+      case 'add-station': await addStationSheet(); break;
       case 'geo-retry': S.pos = null; await locateStations($('#startForm')); break;
       case 'team-range': { const t = JSON.parse(view.dataset.team || '{}'); renderTeam(el.dataset.range, t.employee || '', t.station || ''); break; }
       case 'corr': await rpc('resolve_correction', { p_request: id, p_approve: !!el.dataset.ok, p_note: null }); renderTeam(); break;
