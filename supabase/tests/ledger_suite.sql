@@ -172,6 +172,27 @@ begin
     select count(*) into n from public.shifts where id = sid2 and status = 'day_off';
     r := r || jsonb_build_object('name', 'an empty open shift can become a day off', 'pass', n = 1);
 
+    -- receipts: same photo twice is a duplicate; after the shift is deleted, re-adding it moves it to the new shift
+    perform set_config('role','authenticated',true); perform set_config('request.jwt.claims', json_build_object('sub',u_rep,'role','authenticated')::text, true); perform set_config('request.jwt.claim.sub', u_rep::text, true);
+    rec := public.register_receipt(sid, org || '/' || e_rep || '/' || sid || '/' || repeat('a', 64) || '.jpg', repeat('a', 64));
+    r := r || jsonb_build_object('name', 'the same receipt photo twice is a duplicate', 'pass',
+      (public.register_receipt(sid, org || '/' || e_rep || '/' || sid || '/' || repeat('a', 64) || '.jpg', repeat('a', 64))->>'duplicate')::boolean);
+    perform public.confirm_receipt((rec->>'id')::uuid, 'transaction', 23000, false, 'Smartpay');
+    perform public.cancel_shift(sid, 'started by mistake');
+    sid2 := public.start_shift(st);
+    rec := public.register_receipt(sid2, org || '/' || e_rep || '/' || sid2 || '/' || repeat('a', 64) || '.jpg', repeat('a', 64));
+    select count(*) into n from public.receipts where id = (rec->>'id')::uuid and shift_id = sid2 and status = 'needs_review';
+    r := r || jsonb_build_object('name', 'a receipt from a deleted shift moves to the new shift when added again', 'pass',
+      not (rec->>'duplicate')::boolean and n = 1, 'detail', rec);
+    perform public.confirm_receipt((rec->>'id')::uuid, 'transaction', 23000, false, 'Smartpay');
+    -- day totals: 20 WW, $230 card (from the receipt) + $300 cash = $530 taken vs $500 expected
+    rec := public.end_of_day(sid2, null, '{"WW":20}', 23000, 30000, null, false);
+    r := r || jsonb_build_object('name', 'end of day: 20 WW, $230 card + $300 cash = +$30 extras, $160 commission', 'pass',
+      (rec->>'expected_cents')::int = 50000 and (rec->>'card_cents')::int = 23000 and (rec->>'variance_cents')::int = 3000
+      and (rec->>'commission_cents')::int = 16000, 'detail', rec);
+    r := r || jsonb_build_object('name', 'extras are explained as earnings, not an error', 'pass',
+      rec->'flags' @> '[{"code":"large_variance","level":"info"}]' and (rec->'flags')::text like '%towards your earnings%', 'detail', rec->'flags');
+
     perform set_config('role','none',true); perform set_config('request.jwt.claims','',true); perform set_config('request.jwt.claim.sub','',true);
     select count(*) into n from public.audit_log where org_id = org;
     r := r || jsonb_build_object('name', 'changes are written to the audit log', 'pass', n > 10, 'detail', n);

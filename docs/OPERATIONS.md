@@ -61,16 +61,20 @@ Weekly, on **Invoices**: a draft appears the day after the week ends. Enter the 
 
 **Status: built, but not switched on.** This setup session couldn't open the form: Google is outside its network, and the link supplied looked mangled (it contained a long dash). So no question or field id was guessed.
 
-To switch it on (about 10 minutes):
+To switch it on (about 5 minutes):
 
 1. In Google Forms, make a **copy** of the official form for testing.
-2. In the copy: ⋮ → *Get pre-filled link*. Type a recognisable answer into each question → *Get link*. In the link, each question appears as `entry.123456789=your answer`.
-3. **Admin → Google Form paperwork:**
-   - Paste the copy's link, ending in `/viewform`.
-   - Add one row per question: its `entry.…` id, the question, and where the answer comes from (date, station, Wakawax units, card total, cash total and so on, or a fixed text).
-   - Tick "test copy" and save.
-4. Close a test shift and submit through the app. Check the answers in the copy's **Responses** tab. Then press **I checked it: mark verified**.
-5. Repeat with the **official** form's link and ids, untick "test copy", verify again.
+2. In the copy, open ⋮ → *Get pre-filled link*. In each question, type a keyword:
+   - `DATE`, or pick any date for a date question
+   - `NAME`, `EMAIL`, `STATION`
+   - `WW`, `MF`, `CARD`, `CASH`, `TOTAL`, `EXPECTED`, `OVER`, `COMMISSION`, `HANDOVER`, `NOTES`
+
+   For a question that always has the same answer, just give that answer. Then *Get link* → *Copy link*.
+3. Go to **Admin → Google Form paperwork → Quick setup from a pre-filled link**:
+   1. Paste the link and press *Fill in the questions below*. The app reads every field id from the link.
+   2. Check the rows, tick "test copy", and *Save mapping*.
+4. Close a shift and press *Open the filled-in form*. Check the answers in the copy's **Responses** tab. Then press **I checked it: mark verified**.
+5. Repeat with the **official** form, untick "test copy", and verify again.
 
 Things to know:
 

@@ -1,3 +1,4 @@
+import { parsePrefilledLink } from './formlink.js';
 import { supabase, rpc, select, write, flushOutbox, outboxItems, onOutboxChange, uuid,
   uploadReceipt, queueUpload, dropUpload, pendingUploads, signedUrl, signedUrls, uploadImage, uploadInvoicePdf,
   storeReceiptPhoto, registerReceipt } from './api.js';
@@ -1604,7 +1605,13 @@ async function renderAdmin() {
         <label class="field">Respondent link (ends in /viewform)<input name="url" value="${esc(form?.form_url || '')}" placeholder="https://docs.google.com/forms/d/e/…/viewform"></label>
         <label class="field">Name<input name="name" value="${esc(form?.name || 'Daily paperwork')}"></label>
         <label class="check"><input type="checkbox" name="test" ${!form || form.is_test ? 'checked' : ''}> This is a test copy of the form</label>
-        <p class="muted small">For each question: its field id (entry.123…, from the form's "Get pre-filled link"), its label, and where the answer comes from.</p>
+        <details class="prefill-help" ${form?.field_map?.length ? '' : 'open'}><summary><strong>Quick setup from a pre-filled link</strong></summary>
+          <ol class="muted small"><li>Open the form in Google Forms (editor) → ⋮ → <em>Get pre-filled link</em>.</li>
+            <li>In each question type a keyword: <code>DATE</code>, <code>NAME</code>, <code>EMAIL</code>, <code>STATION</code>, <code>WW</code>, <code>MF</code>, <code>CARD</code>, <code>CASH</code>, <code>TOTAL</code>, <code>EXPECTED</code>, <code>OVER</code>, <code>COMMISSION</code>, <code>HANDOVER</code>, <code>NOTES</code>. For a date question pick any date. For a question that's always the same answer, just pick that answer.</li>
+            <li><em>Get link</em> → <em>Copy link</em>, paste it here.</li></ol>
+          <label class="field">Pre-filled link<textarea name="prefill" rows="3" placeholder="https://docs.google.com/forms/d/e/…/viewform?usp=pp_url&amp;entry.123=DATE…"></textarea></label>
+          <button type="button" class="btn" data-action="parse-prefill">Fill in the questions below</button></details>
+        <p class="muted small">Each question: its field id (entry.123…), a label for you, and where the answer comes from.</p>
         <div id="mapRows" class="stack">${(form?.field_map?.length ? form.field_map : [{ entry: '', label: '', source: 'business_date' }]).map(mapRow).join('')}</div>
         <button type="button" class="btn btn-ghost" data-action="add-map-row">Add question</button>
         <div class="btn-row"><button class="btn">Save mapping</button>${form && !form.verified_at ? `<button type="button" class="btn btn-primary" data-action="verify-form" data-id="${form.id}">I checked it: mark verified</button>` : ''}</div>
@@ -1656,6 +1663,11 @@ view.addEventListener('click', async (e) => {
       case 'mode': S.mode = el.dataset.mode; renderSell(); break;
       case 'pay': S.pay = el.dataset.pay; renderSell(); break;
       case 'record': await recordSale(el); break;
+      case 'parse-prefill': { const f = $('#formCfg'); const r = parsePrefilledLink(f.prefill.value);
+        if (!r) { toast('That is not a Google Forms pre-filled link (it should contain entry.123…=)', 'bad'); break; }
+        f.url.value = r.formUrl; $('#mapRows').innerHTML = r.fields.map(mapRow).join('');
+        const fixed = r.fields.filter((x) => x.source.startsWith('const:')).length;
+        toast(`${r.fields.length} questions found${fixed ? `, ${fixed} with a fixed answer: check those` : ''}. Review, then Save mapping.`, 'good'); break; }
       case 'void': { const why = await ask('Undo this sale? Say why.', { ok: 'Undo sale', danger: true, input: 'e.g. tapped twice' }); if (!why) break;
         await rpc('void_sale', { p_sale: id, p_reason: why }); await loadShift(); renderSell(); toast('Sale undone'); break; }
       case 'confirm-receipt': { e.preventDefault(); const f = el.closest('form'); const amt = parseMoney(f.amount.value);

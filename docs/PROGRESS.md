@@ -1,6 +1,6 @@
 # WakaWax platform — progress log
 
-Last updated 30 Nov 2026. "Verified" below means it was tested; "built" means implemented but not exercised against the live service.
+Last updated 30 Nov 2026 (evening). "Verified" below means it was tested; "built" means implemented but not exercised against the live service.
 
 ## Decisions
 
@@ -32,21 +32,30 @@ Last updated 30 Nov 2026. "Verified" below means it was tested; "built" means im
 | Production deploy on Vercel (`dist/web`), security headers, environment variables | Deployed; config verified |
 | Import of 24 historical days from Notion | Done; totals verified (512 WW, $13,904) |
 
+## 30 Nov 2026: production audit pass
+
+- Audited against the full production brief. Already live and working: ledger, reconciliation, roles and permissions, offline outbox, receipts, invoices, daily scheduled job and admin settings. The first real day ran end to end in the live app (shift, 4-receipt photo, close).
+- **Receipt reading is free and on the phone**: PaddleOCR in a sandboxed worker. On the real 4-receipt photo it reads $100 + $60 + $35 + $35 = $230. The paid server reader is switched off (edge function returns 410).
+- **Re-adding a receipt photo from a deleted shift** used to be silently ignored as a duplicate. It now moves to the open shift and is read again.
+- **Extras (overs and unders) count as earnings.** "You earned" = commission + extras, following the org's overs/shortages rule (same as invoices). The reconciliation flag now explains this instead of reading like an error.
+- **Google Form quick setup**: an admin pastes one pre-filled link (keywords typed into each question). The app reads every field id and maps it, with no guessing. Unit- and browser-tested.
+- docs.google.com was added to the build environment's network. Reading the company form from here was still blocked, so the mapping must be done by the owner (about 5 minutes, see OPERATIONS.md).
+
 ## Tests
 
-- Database suite: `supabase/tests/ledger_suite.sql`, 36/36 passing against production Postgres, inside a block that is always rolled back.
-- Unit tests: `npm test`, 43/43 passing (receipt parsing, money, weeks, plus the earlier app's tests).
-- Browser tests: `npm run test:web`, 11/11 passing at phone size, using a stand-in Supabase client (this build environment can't reach Supabase).
+- Database suite: `supabase/tests/ledger_suite.sql`, 40/40 passing (30 Nov) against production Postgres, inside a block that is always rolled back.
+- Unit tests: `npm test`, 54/54 passing (receipt parsing, money, weeks, plus the earlier app's tests).
+- Browser tests: `npm run test:web`, 21/21 passing at phone size, using a stand-in Supabase client (this build environment can't reach Supabase).
 
 ## Blockers needing the owner
 
 1. **Supabase auth URLs.** Set the Site URL and Redirect URLs to the Vercel address, so confirmation and reset emails work (OPERATIONS.md, setup step 1).
-2. **Google Form mapping.** The form couldn't be opened from the build environment, and the supplied link appears mangled. Map the fields in Admin (about 10 minutes, steps in OPERATIONS.md).
+2. **Google Form mapping.** Admin → Google Form paperwork → *Quick setup from a pre-filled link* (about 5 minutes). Do it on a test copy first, then the live form.
 3. **Fully automatic form submission** needs the company to authorise an Apps Script, or browser automation on its form. The queue is ready; the worker is not built.
 4. **Invoice numbering.** Confirm your real next invoice number (#24 is set; the last one known is #23).
 5. **11 unrecorded days** (1–2 Nov, 12–17 Nov, 19–20 Nov, 24 Nov). Log them or mark them as days off before invoicing those weeks.
 6. **Email sending.** Configure SMTP before inviting more than a couple of people (the built-in sender is rate-limited).
-7. **First real sign-in hasn't happened yet.** No account exists until you create it, so the live sign-in → shift → close → invoice path has only been tested against the stand-in.
+7. ~~First real sign-in~~ Done: the owner signed in and ran a real day on 30 Nov.
 
 ## Not done / next
 

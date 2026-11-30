@@ -243,6 +243,16 @@ await step('admin can open the admin screen; tap targets are large enough', asyn
   const small = await page.evaluate(() => [...document.querySelectorAll('.tabbar a, .btn:not(.btn-sm)')].filter((e) => e.offsetParent && e.getBoundingClientRect().height < 44).length);
   assert.equal(small, 0);
   await noHScroll();
+  // set up the Google Form from one pre-filled link: field ids and sources are read from it
+  await page.fill('#formCfg textarea[name=prefill]', 'https://docs.google.com/forms/d/e/TESTFORM/viewform?usp=pp_url&entry.11=2026-11-30&entry.22=station&entry.33=WW&entry.44=CARD&entry.55=Yes');
+  await page.click('[data-action=parse-prefill]');
+  assert.equal(await page.inputValue('#formCfg input[name=url]'), 'https://docs.google.com/forms/d/e/TESTFORM/viewform');
+  const rows = await page.locator('#mapRows .map-row').evaluateAll((rs) => rs.map((r) => [r.querySelector('[name=entry]').value, r.querySelector('[name=source]').value, r.querySelector('[name=const]').value]));
+  assert.deepEqual(rows, [['entry.11', 'business_date', ''], ['entry.22', 'station_name', ''], ['entry.33', 'ww_units', ''], ['entry.44', 'card_total', ''], ['entry.55', 'const', 'Yes']]);
+  await page.click('#formCfg button:has-text("Save mapping")');
+  const saved = (await calls('admin_save_form_config')).at(-1);
+  assert.equal(saved.args.p_field_map.length, 5);
+  assert.equal(saved.args.p_field_map[4].source, 'const:Yes');
 });
 
 await step('delete a shift, start again, and close with day totals using the counters', async () => {
