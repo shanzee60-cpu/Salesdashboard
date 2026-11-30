@@ -1,4 +1,25 @@
-# Wakawax Sales
+# WakaWax
+
+Sales, shifts, receipts, reconciliation and weekly commission invoices for WakaWax sales reps.
+
+- **App:** https://salesdashboard-two-self.vercel.app (install to the home screen from the browser's Share / menu)
+- **How to run the business with it:** [docs/OPERATIONS.md](docs/OPERATIONS.md)
+- **Build status and open items:** [docs/PROGRESS.md](docs/PROGRESS.md)
+
+```bash
+npm test                 # unit tests
+npm run test:web         # browser tests (needs SUPABASE_URL + SUPABASE_PUBLISHABLE_KEY env, Playwright)
+npm run build            # builds web/ into dist/web
+```
+
+Database: `supabase/migrations/` (apply in order) · tests: `supabase/tests/ledger_suite.sql`.
+
+---
+
+## Earlier single-user version
+
+The sections below describe the first, single-user version (repo root `index.html` + `src/`), kept for reference.
+
 
 A mobile-first app for logging Wakawax daily sales, checking each day reconciles, tracking weekly commission and producing the weekly invoice to A&N Universal.
 
