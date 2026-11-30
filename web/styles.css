@@ -40,8 +40,8 @@ a { color: var(--brand); }
   background: var(--surface); border-bottom: 1px solid var(--border);
 }
 .logo { display: flex; align-items: center; gap: 8px; font-weight: 800; color: var(--text); text-decoration: none; letter-spacing: -.01em; }
-.brandmark { display: grid; place-items: center; width: 56px; height: 56px; border-radius: 16px; background: var(--brand); color: var(--brand-ink); font-weight: 800; font-size: 1.6rem; }
-.brandmark.small { width: 30px; height: 30px; border-radius: 9px; font-size: 1rem; }
+.brandmark { display: block; width: 96px; height: auto; }
+.brandmark.small { width: 40px; }
 .sync { margin-left: auto; font-size: .78rem; font-weight: 600; padding: 3px 10px; border-radius: 999px; background: var(--surface-2); color: var(--muted); }
 .sync.good { background: var(--brand-soft); color: var(--brand); } .sync.warn { background: var(--warn-bg); color: var(--warn-ink); }
 .icon-btn { position: relative; display: grid; place-items: center; width: var(--tap); height: var(--tap); color: var(--text); }

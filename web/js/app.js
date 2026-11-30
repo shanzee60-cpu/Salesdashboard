@@ -129,7 +129,7 @@ function renderAuth(mode = 'signin', note = '') {
   document.body.classList.add('signed-out');
   view.innerHTML = `
   <section class="auth">
-    <div class="brandmark" aria-hidden="true">W</div>
+    <img class="brandmark" src="icons/logo.png" alt="" width="96" height="53">
     <h1>WakaWax</h1>
     <p class="muted">${mode === 'signup' ? 'Create your account with the email your manager invited.' : mode === 'reset' ? 'We will email you a link to set a new password.' : 'Sign in to start your shift.'}</p>
     ${note ? `<p class="notice">${esc(note)}</p>` : ''}
