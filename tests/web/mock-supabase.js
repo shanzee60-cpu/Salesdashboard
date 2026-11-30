@@ -69,6 +69,7 @@ class Query {
   is(c, v) { this.filters.push((r) => (r[c] ?? null) === v); return this; }
   in(c, vs) { this.filters.push((r) => vs.includes(r[c])); return this; }
   gte(c, v) { this.filters.push((r) => r[c] >= v); return this; }
+  lte(c, v) { this.filters.push((r) => r[c] <= v); return this; }
   order(c, o = {}) { this.orderBy = [c, o.ascending !== false]; return this; }
   limit(n) { this.limitN = n; return this; }
   update(vals) { this.updateVals = vals; return this; }

@@ -134,6 +134,28 @@ await step('invoices page builds a draft and shows the incentive requirement', a
   await page.getByRole('button', { name: 'Build draft' }).click();
   await page.getByText(/Enter this week's incentive/).first().waitFor();
 });
+await step('imported invoice from months ago is in the week list and shows bottles sold', async () => {
+  await page.evaluate(() => {
+    const db = window.__mock.db;
+    db.invoices.push({ id: 'inv-old', employee_id: db.employees[0].id, status: 'issued', imported: true, printed_number: '8', number: null, revision: 1,
+      period_start: '2026-03-03', period_end: '2026-03-09', issue_date: '2026-03-09', total_cents: 50400, gst_cents: 0, subtotal_cents: 50400, flags: [] });
+    db.invoice_lines.push({ id: 'l1', invoice_id: 'inv-old', position: 1, item: 'Wakawax', qty: 60, rate_cents: 700, amount_cents: 42000, kind: 'product' },
+      { id: 'l2', invoice_id: 'inv-old', position: 2, item: 'Microfibers', qty: 3, rate_cents: 300, amount_cents: 900, kind: 'product' },
+      { id: 'l3', invoice_id: 'inv-old', position: 3, item: 'Extras', qty: 1, rate_cents: 7500, amount_cents: 7500, kind: 'extras' });
+  });
+  await page.goto(page.url().replace(/#.*$/, '#home'));
+  await page.click('a[data-route=invoices]');
+  await page.locator('#weekPick option[value="2026-03-09"]').waitFor({ state: 'attached' });
+  assert.ok(await page.locator('#weekPick option').count() > 10, 'more than 10 weeks listed');
+  await page.selectOption('#weekPick', '2026-03-09');
+  await page.locator('.kpi', { hasText: 'Wakawax sold' }).first().getByText('60').waitFor();
+  await page.locator('.kpi', { hasText: 'Microfibre sold' }).first().getByText('3').waitFor();
+  await noHScroll();
+});
+await step('shift detail sheet scrolls when its content is taller than the screen', async () => {
+  const ov = await page.evaluate(() => getComputedStyle(document.querySelector('#sheet')).overflowY);
+  assert.equal(ov, 'auto');
+});
 await step('admin can open the admin screen; tap targets are large enough', async () => {
   await page.goto(page.url().replace(/#.*$/, '#admin'));
   await page.getByRole('heading', { name: 'Google Form paperwork' }).waitFor();

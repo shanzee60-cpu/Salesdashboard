@@ -180,6 +180,15 @@ function renderSetPassword() {
 }
 
 // ---------------------------------------------------------------- HOME
+const lastStation = () => { try { return localStorage.getItem('ww.lastStation') || ''; } catch { return ''; } };
+/** Station <option>s grouped by state, so a long list (all Pearl Energy sites) stays easy to scan. */
+function stationOptions(list, selected = '') {
+  const groups = new Map();
+  for (const s of list) { const r = s.region || 'Other'; if (!groups.has(r)) groups.set(r, []); groups.get(r).push(s); }
+  const opt = (s) => `<option value="${s.id}" ${s.id === selected ? 'selected' : ''}>${esc(s.name)}</option>`;
+  if (groups.size < 2) return list.map(opt).join('');
+  return [...groups].sort(([a], [b]) => a.localeCompare(b)).map(([r, ss]) => `<optgroup label="${esc(r)}">${ss.map(opt).join('')}</optgroup>`).join('');
+}
 function kpi(label, value, sub = '') { return `<div class="kpi"><span class="kpi-label">${label}</span><strong class="kpi-value">${value}</strong>${sub ? `<span class="kpi-sub">${sub}</span>` : ''}</div>`; }
 
 async function renderHome() {
@@ -192,7 +201,7 @@ async function renderHome() {
       <h2>Start today's shift</h2><p class="muted">${longDate(todayKey())}</p>
       <form id="startForm" class="stack">
         <label class="field">Petrol station<select name="station" required>
-          ${S.myStations.length ? S.myStations.map((s) => `<option value="${s.id}">${esc(s.name)}</option>`).join('') : '<option value="">No stations set up yet</option>'}
+          ${S.myStations.length ? stationOptions(S.myStations, lastStation()) : '<option value="">No stations set up yet</option>'}
         </select></label>
         <label class="field">Cash float at start<input name="float" inputmode="decimal" placeholder="0.00" autocomplete="off"></label>
         <button class="btn btn-primary btn-lg">Start shift</button>
@@ -229,7 +238,7 @@ async function renderHome() {
     const flt = f.float.value.trim() ? parseMoney(f.float.value) : 0;
     if (flt === null) return toast('Float must be an amount like 50 or 50.00', 'bad');
     busy(btn, true);
-    try { await rpc('start_shift', { p_station: f.station.value || null, p_opening_float_cents: flt }); await loadShift(); location.hash = '#sell'; route(); } catch (err) { fail(err); } finally { busy(btn, false); }
+    try { try { localStorage.setItem('ww.lastStation', f.station.value); } catch { /* private mode */ } await rpc('start_shift', { p_station: f.station.value || null, p_opening_float_cents: flt }); await loadShift(); location.hash = '#sell'; route(); } catch (err) { fail(err); } finally { busy(btn, false); }
   };
 }
 
@@ -529,35 +538,75 @@ async function shiftDetail(id) {
 // ---------------------------------------------------------------- INVOICES
 /** Imported invoices keep the number exactly as printed (it may repeat or be blank). */
 const invLabel = (i) => (i.number ? `#${i.number}` : i.imported ? (i.printed_number ? `#${i.printed_number} (imported)` : 'Imported, no number') : 'Draft');
+/** Bottles on an invoice, read from its lines (imported invoices spell the items a few ways). */
+function invBottles(lines) {
+  const t = { ww: 0, mf: 0, extras: 0, incentive: 0 };
+  for (const l of lines) {
+    if (/waka/i.test(l.item)) t.ww += l.qty;
+    else if (/micro/i.test(l.item)) t.mf += l.qty;
+    else if (l.kind === 'extras' || /extra/i.test(l.item)) t.extras += l.amount_cents;
+    else t.incentive += l.amount_cents;
+  }
+  return t;
+}
+
 async function renderInvoices(selectedEnd) {
-  const end = selectedEnd || periodEnd(addDays(todayKey(), -1), S.org.week_start_dow, S.org.week_length_days);
-  const ends = []; for (let i = 0, k = periodEnd(todayKey(), S.org.week_start_dow, S.org.week_length_days); i < 10; i++, k = addDays(k, -7)) ends.push(k);
+  const W = [S.org.week_start_dow, S.org.week_length_days];
+  const end = selectedEnd || periodEnd(addDays(todayKey(), -1), ...W);
   const [invs, profile] = await Promise.all([
     select('invoices', (q) => q.eq('employee_id', S.me.id).order('period_end', { ascending: false })),
     select('invoice_profiles', (q) => q.eq('employee_id', S.me.id)),
   ]);
-  const inv = invs.find((i) => i.period_end === end && i.status !== 'void');
-  const lines = inv ? await select('invoice_lines', (q) => q.eq('invoice_id', inv.id).order('position')) : [];
-  const inc = await select('weekly_adjustments', (q) => q.eq('employee_id', S.me.id).eq('period_end', end).eq('kind', 'incentive'));
+  const live = invs.filter((i) => i.status !== 'void');
+  const allLines = live.length ? await select('invoice_lines', (q) => q.in('invoice_id', live.map((i) => i.id)).order('position')) : [];
+  const linesOf = (id) => allLines.filter((l) => l.invoice_id === id);
+  // Every week back to the first invoice, plus each invoice's own end date (imported ones may end on a Monday).
+  const earliest = live.reduce((m, i) => (i.period_start < m ? i.period_start : m), addDays(todayKey(), -70));
+  const set = new Set(live.map((i) => i.period_end));
+  for (let k = periodEnd(todayKey(), ...W); k >= earliest; k = addDays(k, -7)) set.add(k);
+  set.add(end);
+  const ends = [...set].sort().reverse();
+  const invFor = (k) => live.find((i) => i.period_end === k);
+  const inv = invFor(end);
+  const lines = inv ? linesOf(inv.id) : [];
+  const from = inv?.period_start || addDays(end, -(S.org.week_length_days - 1));
+  const [inc, shifts] = await Promise.all([
+    select('weekly_adjustments', (q) => q.eq('employee_id', S.me.id).eq('period_end', end).eq('kind', 'incentive')),
+    select('shifts', (q) => q.eq('employee_id', S.me.id).gte('business_date', from).lte('business_date', end).neq('status', 'cancelled').order('business_date')),
+  ]);
+  const snaps = shifts.length ? await select('reconciliation_snapshots', (q) => q.in('shift_id', shifts.map((x) => x.id)).order('created_at', { ascending: false })) : [];
+  const b = invBottles(lines);
+  const issued = live.filter((i) => i.status !== 'draft');
+  const all = issued.reduce((t, i) => { const x = invBottles(linesOf(i.id)); t.ww += x.ww; t.mf += x.mf; t.total += i.total_cents; return t; }, { ww: 0, mf: 0, total: 0 });
+  const days = shifts.map((sh) => {
+    const sn = snaps.find((x) => x.shift_id === sh.id);
+    const u = sn?.units || {};
+    return `<tr><th>${dayLabel(sh.business_date)}</th>${sh.status === 'day_off' ? '<td colspan="5" class="muted">Day off</td>' : `<td>${u.WW ?? u.ww ?? 0}</td><td>${u.MF ?? u.mf ?? 0}</td><td>${sn ? money(sn.card_cents) : '—'}</td><td>${sn ? money(sn.cash_sales_cents) : '—'}</td><td>${sn ? money(sn.card_cents + sn.cash_sales_cents) : '—'}</td>`}</tr>`;
+  }).join('');
   view.innerHTML = `
     <section class="card"><div class="row-between"><h2>Invoice</h2>
-      <select id="weekPick" aria-label="Week">${ends.map((k) => `<option value="${k}" ${k === end ? 'selected' : ''}>w/e ${dayLabel(k)}</option>`).join('')}</select></div>
+      <select id="weekPick" aria-label="Week">${ends.map((k) => { const i = invFor(k); return `<option value="${k}" ${k === end ? 'selected' : ''}>w/e ${dayLabel(k)}${k.slice(0, 4) !== todayKey().slice(0, 4) ? `/${k.slice(2, 4)}` : ''}${i && i.status !== 'draft' ? ` · ${invLabel(i).replace(' (imported)', '')} · ${moneyShort(i.total_cents)}` : ''}</option>`; }).join('')}</select></div>
       ${!profile.length ? '<p class="flag block">Add your invoice details in Settings first.</p>' : ''}
       ${inv ? `<div class="row-between"><span class="chip ${inv.status === 'paid' ? 'good' : inv.status === 'draft' ? '' : 'warn'}">${inv.status === 'draft' ? 'Draft' : `${invLabel(inv)} · ${inv.status}`}</span>
-        <span class="muted small">${dayLabel(inv.period_start)} – ${dayLabel(inv.period_end)}</span></div>` : ''}
+        <span class="muted small">${dayLabel(inv.period_start)} – ${dayLabel(inv.period_end)}${inv.issue_date ? ` · dated ${invoiceDate(inv.issue_date)}` : ''}</span></div>` : ''}
       ${!inv || inv.status === 'draft' ? `<form id="incForm" class="row-2 inline-form"><label class="field">This week's incentive<input name="inc" inputmode="decimal" value="${inc[0] ? (inc[0].amount_cents / 100).toFixed(2) : ''}" placeholder="0.00"></label><button class="btn">Save</button></form>` : ''}
-      ${inv ? `<div class="table-wrap"><table><thead><tr><th>Item</th><th>Qty</th><th>Rate</th><th>Amount</th></tr></thead><tbody>
+      ${inv ? `<div class="kpis">${kpi('Wakawax sold', b.ww, 'bottles')}${kpi('Microfibre sold', b.mf, 'cloths')}${kpi('Extras', money(b.extras))}${kpi('Incentives', money(b.incentive))}</div>
+        <div class="table-wrap"><table><thead><tr><th>Item</th><th>Qty</th><th>Rate</th><th>Amount</th></tr></thead><tbody>
         ${lines.map((l) => `<tr><th>${esc(l.item)}</th><td>${l.qty}</td><td>${money(l.rate_cents)}</td><td class="${l.amount_cents < 0 ? 'down' : ''}">${money(l.amount_cents)}</td></tr>`).join('')}</tbody>
         <tfoot>${inv.gst_cents ? `<tr><th>GST</th><td></td><td></td><td>${money(inv.gst_cents)}</td></tr>` : ''}<tr><th>Total</th><td></td><td></td><td>${money(inv.total_cents)}</td></tr></tfoot></table></div>
         ${(inv.flags || []).map((f) => `<p class="flag ${f.level}">${esc(f.message)}</p>`).join('')}` : '<p class="muted">No invoice for this week yet.</p>'}
+      ${days ? `<h3>Day by day</h3><div class="table-wrap"><table><thead><tr><th>Day</th><th>WW</th><th>MF</th><th>Card</th><th>Cash</th><th>Taken</th></tr></thead><tbody>${days}</tbody></table></div>`
+        : inv?.imported ? '<p class="muted small">Imported invoice: no daily sales were logged in the app for this week.</p>' : ''}
       <div class="btn-row">
         ${!inv || inv.status === 'draft' ? `<button class="btn" data-action="build-invoice" data-end="${end}">${inv ? 'Refresh' : 'Build draft'}</button>` : ''}
         ${inv?.status === 'draft' ? `<button class="btn btn-primary" data-action="issue-invoice" data-id="${inv.id}">Issue invoice</button>` : ''}
         ${inv && inv.status !== 'draft' ? `<button class="btn btn-primary" data-action="pdf-invoice" data-id="${inv.id}">Download PDF</button>` : ''}
         ${inv && ['issued', 'overdue'].includes(inv.status) ? `<button class="btn" data-action="paid-invoice" data-id="${inv.id}">Mark paid</button><button class="btn btn-ghost" data-action="revise-invoice" data-id="${inv.id}">Correct it</button>` : ''}
       </div></section>
-    <section class="card"><h2>All invoices</h2><ul class="list">${invs.filter((i) => i.status !== 'draft').map((i) => `<li class="sale" data-action="pick-week" data-end="${i.period_end}" role="button" tabindex="0">
-      <div><strong>${invLabel(i)}${i.revision > 1 ? ` (rev ${i.revision})` : ''}</strong><span class="muted small">${i.imported ? longDate(i.issue_date) : `w/e ${dayLabel(i.period_end)}`} · ${i.status}</span></div><span>${money(i.total_cents)}</span></li>`).join('') || '<li class="empty">None issued yet.</li>'}</ul></section>`;
+    <section class="card"><h2>All invoices</h2>
+      ${issued.length ? `<div class="kpis">${kpi('Invoices', issued.length)}${kpi('Total billed', money(all.total))}${kpi('Wakawax sold', all.ww, 'bottles')}${kpi('Microfibre sold', all.mf, 'cloths')}</div>` : ''}
+      <ul class="list">${issued.map((i) => { const x = invBottles(linesOf(i.id)); return `<li class="sale" data-action="pick-week" data-end="${i.period_end}" role="button" tabindex="0">
+      <div><strong>${invLabel(i)}${i.revision > 1 ? ` (rev ${i.revision})` : ''}</strong><span class="muted small">${i.imported ? longDate(i.issue_date) : `w/e ${dayLabel(i.period_end)}`} · ${x.ww} WW · ${x.mf} MF · ${i.status}</span></div><span>${money(i.total_cents)}</span></li>`; }).join('') || '<li class="empty">None issued yet.</li>'}</ul></section>`;
   $('#weekPick').onchange = (e) => renderInvoices(e.target.value);
   const f = $('#incForm');
   if (f) f.onsubmit = async (e) => {
@@ -599,7 +648,7 @@ async function renderTeam(range = 'week', employee = '', station = '') {
     <section class="card filters">
       <div class="seg" role="radiogroup">${Object.entries({ today: 'Today', week: 'This week', last: 'Last week', month: 'Month', 90: '90 days' }).map(([k, v]) => `<button role="radio" aria-checked="${k === range}" data-action="team-range" data-range="${k}">${v}</button>`).join('')}</div>
       <div class="row-2"><select id="fEmp"><option value="">All staff</option>${emps.map((e) => `<option value="${e.id}" ${e.id === employee ? 'selected' : ''}>${esc(e.full_name)}</option>`).join('')}</select>
-      <select id="fSt"><option value="">All stations</option>${S.stations.map((s) => `<option value="${s.id}" ${s.id === station ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select></div>
+      <select id="fSt"><option value="">All stations</option>${stationOptions(S.stations, station)}</select></div>
       <p class="muted small">${longDate(from)} – ${longDate(to)} · actual recorded figures only</p></section>
     <section class="kpis wide">${kpi('Sales', money(tt.expected_cents))}${kpi('Commission', money(tt.commission_cents))}
       ${S.products.map((p) => kpi(esc(p.name), d.units?.[p.code] ?? 0)).join('')}${kpi('Card', money(tt.card_cents))}${kpi('Cash', money(tt.cash_cents))}
@@ -801,7 +850,7 @@ view.addEventListener('click', async (e) => {
       case 'paid-invoice': await rpc('set_invoice_status', { p_invoice: id, p_status: 'paid' }); renderInvoices(); break;
       case 'revise-invoice': { const why = await ask('Correct this invoice? It will be voided and a new revision drafted.', { ok: 'Correct', input: 'What is wrong' }); if (!why) break;
         await rpc('revise_invoice', { p_invoice: id, p_reason: why }); renderInvoices(); break; }
-      case 'pick-week': renderInvoices(el.dataset.end); break;
+      case 'pick-week': await renderInvoices(el.dataset.end); window.scrollTo({ top: 0, behavior: 'smooth' }); break;
       case 'team-range': { const t = JSON.parse(view.dataset.team || '{}'); renderTeam(el.dataset.range, t.employee || '', t.station || ''); break; }
       case 'corr': await rpc('resolve_correction', { p_request: id, p_approve: !!el.dataset.ok, p_note: null }); renderTeam(); break;
       case 'assign': await rpc('set_station_assignment', { p_employee: el.dataset.emp, p_station: el.dataset.st, p_assigned: el.checked }); break;
