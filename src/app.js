@@ -942,3 +942,25 @@ initData();
 pickStartWeek();
 render();
 connectCloud();
+loadPublishedSales();
+
+/**
+ * Hosted outside claude.ai (e.g. Vercel), the app can ship a data/sales.json
+ * snapshot. Its days are merged into this browser's log on open: new days are
+ * added, days already logged here are left as they are (never overwritten).
+ */
+async function loadPublishedSales() {
+  if (typeof window.claude?.use === 'function') return; // claude.ai page: its database is the source
+  let rows;
+  try {
+    const r = await fetch('data/sales.json', { cache: 'no-cache' });
+    if (!r.ok) return;
+    rows = await r.json();
+  } catch { return; }
+  if (!Array.isArray(rows)) return;
+  const res = mergeDays(state.days, rows, {});
+  if (!res.added) return;
+  state.days = res.days;
+  pickStartWeek();
+  commit(`Loaded ${res.added} day(s) of sales`);
+}
