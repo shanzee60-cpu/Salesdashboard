@@ -62,6 +62,14 @@ function currentPrice(productId, stationId, date = todayKey()) {
     .sort((a, b) => (b.station_id ? 1 : 0) - (a.station_id ? 1 : 0) || b.effective_from.localeCompare(a.effective_from) || b.created_at.localeCompare(a.created_at))[0]?.price_cents ?? null;
 }
 
+// What you take home for a day: commission plus your extras (sold above price = over, discounts = under),
+// following the organisation's rule for overs and shortages on invoices.
+function earnings(commission, extras) {
+  const x = extras ?? 0; const mode = S.org?.variance_to_commission || 'all';
+  return (commission || 0) + (mode === 'all' ? x : mode === 'overs_only' ? Math.max(0, x) : 0);
+}
+const signedShort = (v) => `${v > 0 ? '+' : v < 0 ? '−' : ''}${moneyShort(Math.abs(v))}`;
+
 async function loadBase() {
   const [me] = await select('employees', (q) => q.eq('user_id', S.user.id).eq('active', true));
   S.me = me || null;
@@ -501,8 +509,9 @@ async function renderHome(selDate) {
   const m = d && worked(d) ? d : null;
   const summary = m && sh?.status !== 'open' ? `<section class="card"><div class="row-between"><h2>Day summary</h2><span class="faint small">${isToday ? 'Today' : dayLabel(sel)}</span></div>
       <div class="compare"><div><span class="c-label">Taken</span><span class="c-value">${m.taken != null ? moneyShort(m.taken) : '—'}</span></div>
-        <div><span class="c-label">Extras</span><span class="c-value ${m.extras > 0 ? 'up' : m.extras < 0 ? 'down' : ''}">${m.extras != null ? (m.extras >= 0 ? '+' : '−') + moneyShort(Math.abs(m.extras)) : '—'}</span></div>
-        <div><span class="c-label">Commission</span><span class="c-value">${moneyShort(m.commission)}</span></div></div>
+        <div><span class="c-label">Extras</span><span class="c-value ${m.extras > 0 ? 'up' : m.extras < 0 ? 'down' : ''}">${m.extras != null ? signedShort(m.extras) : '—'}</span></div>
+        <div><span class="c-label">You earned</span><span class="c-value up">${moneyShort(earnings(m.commission, m.extras))}</span></div></div>
+      <p class="faint small">Commission ${moneyShort(m.commission)}${m.extras ? ` ${m.extras > 0 ? '+' : '−'} extras ${moneyShort(Math.abs(m.extras))}` : ''}</p>
       <p class="faint small">${S.products.map((p) => `${m.units[p.code] || 0} ${esc(p.name)}`).join(' · ')} · product value ${moneyShort(m.value)}${avg.takenDays && m.taken != null ? ` · ${delta(m.taken, avg.taken / avg.takenDays)} vs 30-day avg` : ''}</p>
       ${isToday && sh?.status === 'closed' ? '<a class="btn" href="#close">Paperwork &amp; Google Form</a>' : ''}</section>` : '';
 
@@ -580,7 +589,7 @@ async function logInteraction(kind, btn) {
 
 function shiftStatsHtml() {
   const r = S.recon;
-  return `${S.products.map((p) => kpi(esc(p.name), r?.units?.[p.code] ?? 0)).join('')}${kpi('Sales today', money(r?.expected_cents ?? 0))}${kpi('Commission today', money(r?.commission_cents ?? 0))}`;
+  return `${S.products.map((p) => kpi(esc(p.name), r?.units?.[p.code] ?? 0)).join('')}${kpi('Sales today', money(r?.expected_cents ?? 0))}${kpi('Earned today', money(earnings(r?.commission_cents ?? 0, r?.variance_cents)), 'commission + extras')}`;
 }
 
 function reconSummary(r) {
@@ -591,10 +600,11 @@ function reconSummary(r) {
     <dt>Card (verified)</dt><dd>${money(r.card_cents)}</dd>
     ${r.other_cents ? `<dt>Other payments</dt><dd>${money(r.other_cents)}</dd>` : ''}
     <dt>Cash taken</dt><dd>${r.cash_sales_cents === null ? '<span class="muted">count needed</span>' : money(r.cash_sales_cents)}</dd>
-    <dt class="strong">Over / short</dt><dd class="strong ${v > 0 ? 'up' : v < 0 ? 'down' : ''}">${v === null ? '—' : v === 0 ? 'Balanced' : signedMoney(v)}</dd>
+    <dt>Extras (over / under)</dt><dd class="${v > 0 ? 'up' : v < 0 ? 'down' : ''}">${v === null ? '—' : v === 0 ? 'None' : signedMoney(v)}</dd>
     <dt>Commission</dt><dd>${money(r.commission_cents)}</dd>
+    <dt class="strong">You earned</dt><dd class="strong">${money(earnings(r.commission_cents, v))}</dd>
   </dl>
-  ${(r.flags || []).map((f) => `<p class="flag ${f.level}">${esc(f.message)}</p>`).join('')}`;
+  ${(r.flags || []).filter((f) => f.code !== 'large_variance').map((f) => `<p class="flag ${f.level}">${esc(f.message)}</p>`).join('')}`;
 }
 
 // ---------------------------------------------------------------- SELL
@@ -931,9 +941,13 @@ async function renderClose() {
     const taken = (E.card || 0) + (E.cash || 0);
     const extras = taken - value;
     const bottles = S.products.map((p) => `${E.units[p.code] || 0} ${esc(p.code)}`).join(' · ');
+    const rates = Object.fromEntries((S.recon?.lines || []).map((l) => [l.code, l.rate_cents]));
+    const known = S.products.every((p) => !(E.units[p.code] > 0) || rates[p.code] != null);
+    const comm = S.products.reduce((t, p) => t + (E.units[p.code] || 0) * (rates[p.code] || 0), 0);
     $('#eodLive').innerHTML = `<div><span>Product value</span><strong>${money(value)}</strong></div><div><span>Taken (card + cash)</span><strong>${money(taken)}</strong></div>
       <div class="${extras < 0 ? 'down' : extras > 0 ? 'up' : ''}"><span>Extras</span><strong>${extras < 0 ? '−' : extras > 0 ? '+' : ''}${money(Math.abs(extras))}</strong></div>
-      <p class="muted small">${bottles}${extras < 0 ? ' · short: check the numbers' : ''}</p>`;
+      ${known && comm ? `<div><span>You earn (commission ${money(comm)} ${extras < 0 ? '−' : '+'} extras)</span><strong>${money(earnings(comm, extras))}</strong></div>` : ''}
+      <p class="muted small">${bottles}${extras < 0 ? ' · under: check the numbers if you gave no discount' : ''}</p>`;
   };
   E.paint = paint;
   root.querySelectorAll('.counter-val, #eodCash').forEach((i) => { i.oninput = paint; i.onfocus = () => i.select(); });

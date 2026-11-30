@@ -288,6 +288,12 @@ await step('delete a shift, start again, and close with day totals using the cou
   await page.locator('#eodLive').getByText('$95.00', { exact: true }).waitFor(); // product value: 3 x 25 + 2 x 10
   await page.click('[data-action=eod-close]'); await page.click('#askOk');
   await page.getByRole('heading', { name: 'Day summary' }).waitFor();
+  // extras (taken 235.75 - value 95 = +140.75) count towards earnings with commission (3 x 8 + 2 x 2 = 28)
+  await page.locator('section.card', { has: page.getByRole('heading', { name: 'Day summary' }) }).getByText('You earned').waitFor();
+  await page.goto(page.url().split('#')[0] + '#close');
+  await page.locator('dl.recon').getByText('You earned').waitFor();
+  assert.match(await page.locator('dl.recon').innerText(), /\+\$140\.75[\s\S]*\$28\.00[\s\S]*\$168\.75/);
+  if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/day-summary.png`, fullPage: true });
   const c = (await calls('end_of_day')).at(-1);
   assert.deepEqual(c.args.p_units, { WW: 3, MF: 2 });
   assert.equal(c.args.p_card_cents, 19575, 'card total = all confirmed receipts (75.75 read on the phone + 60 checked + 60 typed)');

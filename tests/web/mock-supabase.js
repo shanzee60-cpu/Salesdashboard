@@ -33,7 +33,8 @@ function recon(shiftId) {
   const cash = shift.closing_cash_count_cents === null ? null : shift.closing_cash_count_cents - shift.opening_float_cents;
   const actual = cash === null ? null : card + cash;
   return { shift_id: shiftId, expected_cents: expected, card_cents: card, other_cents: 0, cash_sales_cents: cash, actual_cents: actual,
-    variance_cents: actual === null ? null : actual - expected, commission_cents: commission, units, lines: [],
+    variance_cents: actual === null ? null : actual - expected, commission_cents: commission, units,
+    lines: Object.entries(units).map(([code, n]) => ({ code, units: n, rate_cents: code === 'WW' ? 800 : 200 })),
     flags: cash === null ? [{ level: 'block', message: 'Enter your closing cash count (0 if none).' }] : [] };
 }
 
