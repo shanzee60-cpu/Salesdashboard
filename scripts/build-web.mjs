@@ -18,27 +18,5 @@ rmSync(OUT, { recursive: true, force: true });
 cpSync(join(ROOT, 'web'), OUT, { recursive: true, filter: (src) => !src.endsWith('config.example.js') });
 writeFileSync(join(OUT, 'js', 'config.js'),
   `export const CONFIG = ${JSON.stringify({ supabaseUrl: url, supabaseKey: key, environment: process.env.APP_ENV || process.env.VERCEL_ENV || 'development' })};\n`);
-const csp = [
-  "default-src 'self'",
-  "script-src 'self' https://cdn.jsdelivr.net blob: 'wasm-unsafe-eval'",
-  `connect-src 'self' ${url} ${url.replace('https://', 'wss://')} https://cdn.jsdelivr.net https://tessdata.projectnaptha.com`,
-  "img-src 'self' data: blob: https://*.supabase.co",
-  "style-src 'self' 'unsafe-inline'",
-  "worker-src 'self' blob:",
-  "frame-ancestors 'none'",
-  "base-uri 'self'",
-  "form-action 'self'",
-].join('; ');
-writeFileSync(join(OUT, 'vercel.json'), JSON.stringify({
-  headers: [
-    { source: '/(.*)', headers: [
-      { key: 'Content-Security-Policy', value: csp },
-      { key: 'X-Content-Type-Options', value: 'nosniff' },
-      { key: 'Referrer-Policy', value: 'strict-origin-when-cross-origin' },
-      { key: 'Permissions-Policy', value: 'camera=(self), geolocation=(), microphone=()' },
-      { key: 'Strict-Transport-Security', value: 'max-age=63072000; includeSubDomains' },
-    ] },
-    { source: '/sw.js', headers: [{ key: 'Cache-Control', value: 'no-cache' }] },
-  ],
-}, null, 2));
+// Security headers live in /vercel.json at the repository root (Vercel only reads it there).
 console.log(`built ${OUT} (${process.env.APP_ENV || process.env.VERCEL_ENV || 'development'})`);
