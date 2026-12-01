@@ -33,8 +33,8 @@ await page.route('https://photon.komoot.io/**', (r) => r.fulfill({ contentType: 
   { geometry: { coordinates: [150.8667611, -33.6762058] }, properties: { name: 'Riverstone Petroleum', district: 'Riverstone', state: 'New South Wales', street: 'Piccadilly Street' } }] }) }));
 // Stand-in for the PaddleOCR worker: the first photo reads as two receipts (one per strip), later photos fail
 // so the backup reader path is exercised too.
-await page.route('**/js/ocr-worker.js', (r) => r.fulfill({ contentType: 'text/javascript', body: `let n = 0; self.onmessage = (e) => { n++;
-  if (n > 1) return self.postMessage({ id: e.data.id, error: 'stub: unavailable' });
+await page.route('**/js/ocr-worker.js', (r) => r.fulfill({ contentType: 'text/javascript', body: `let n = 0; self.onmessage = (e) => { if (e.data.warm) return self.postMessage({ id: e.data.id, ready: true }); n++;
+  if (n > 1) return self.postMessage({ id: e.data.id, error: 'reading: stub unavailable' });
   self.postMessage({ id: e.data.id, lines: [['SMARTPAY', 'PURCHASE $25.00', 'TOTAL AUD $25.00', 'APPROVED', 'TXN REF: 001001', 'CUSTOMER COPY'],
     ['PURCHASE $50.00', 'SURCHARGE $0.75', 'TOTAL AUD $50.75', 'APPROVED', 'TXN REF: 001002', 'CUSTOMER COPY']].slice(0, Math.max(2, e.data.images.length)) }); };` }));
 await page.route('https://cdn.jsdelivr.net/npm/tesseract.js**', (r) => r.fulfill({ body: '', contentType: 'text/javascript' }));
@@ -282,6 +282,10 @@ await step('delete a shift, start again, and close with day totals using the cou
   await page.setInputFiles('#eodReceipts', { name: 'more.jpg', mimeType: 'image/jpeg', buffer: Buffer.concat([jpeg, Buffer.from([2])]) });
   await page.locator('.cardbox form.receipt.multi').waitFor({ timeout: 15000 });
   assert.deepEqual(await page.locator('.cardbox form.receipt.multi .amt').evaluateAll((els) => els.map((e) => e.value)), ['40.00', '20.00']);
+  // it says why the free reader didn't read it, and offers to read it again
+  await page.locator('.cardbox form.receipt.multi .reader-note').getByText(/reading: stub unavailable/).waitFor();
+  await page.locator('.cardbox form.receipt.multi [data-action=reread-receipt]').waitFor();
+  await page.locator('#readerState').getByText('Receipt reader ready').waitFor();
   await page.locator('.cardbox form.receipt.multi .amt-total').getByText('$60.00').waitFor();
   await page.click('.cardbox form.receipt.multi [data-action=confirm-receipt]');
   await page.locator('#cardTotal').getByText('$135.75').waitFor();

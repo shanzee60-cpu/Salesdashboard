@@ -126,3 +126,10 @@ test('real photo of four Smartpay receipts (PaddleOCR lines per strip) totals $2
   assert.equal(r.amount_cents, 23000);
   assert.equal(r.uncertain, false);
 });
+
+test('"BATCH NO" on an ordinary Smartpay receipt does not make it a settlement report', () => {
+  const r = parseReceiptText('SMARTPAY\nPURCHASE $35.00\nTOTAL AUD $35.00\nSTAN: 005131 TXN REF: 000663\nBATCH NO 000052\nAPPROVED');
+  assert.equal(r.kind, 'transaction');
+  assert.equal(r.amount_cents, 3500);
+  assert.equal(parseReceiptText('SETTLEMENT REPORT\nBATCH TOTALS\nTOTAL $230.00').kind, 'settlement');
+});

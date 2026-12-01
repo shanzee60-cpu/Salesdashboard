@@ -4,7 +4,7 @@ import { supabase, rpc, select, write, flushOutbox, outboxItems, onOutboxChange,
   storeReceiptPhoto, registerReceipt } from './api.js';
 import { money, moneyShort, signedMoney, parseMoney, todayKey, addDays, periodEnd, periodStart, dayLabel, longDate,
   invoiceDate, timeOf, esc, isoDow } from './util.js';
-import { sha256Hex, compressImage, readReceipt, readReceiptPaddle } from './receipts.js';
+import { sha256Hex, compressImage, readReceipt, readReceiptPaddle, lastReaderError } from './receipts.js';
 import { invoicePdf } from './invoice-pdf.js';
 import { loadDays, summarise, insights, streak, worked } from './perf.js';
 import { ring, miniRing, areaChart, bars, heatmap, funnel, capsules, spark } from './charts.js';
@@ -784,6 +784,13 @@ async function renderReceipts() {
   };
 }
 
+function readerNote(r) {
+  const x = r.extraction || {};
+  if (x.reader === 'paddle') return '';
+  return `<div class="reader-note"><p class="muted small">${x.reader_error ? `The free reader couldn't run (${esc(x.reader_error)}), so a less accurate backup read this. ` : 'Read by the backup reader. '}Check every amount, or read it again.</p>
+    <button type="button" class="btn btn-sm" data-action="reread-receipt" data-id="${r.id}" data-path="${esc(r.storage_path)}">Read again</button></div>`;
+}
+
 function receiptReview(r) {
   const x = r.extraction || {};
   if (x.multi) {
@@ -792,6 +799,7 @@ function receiptReview(r) {
       <span class="faint small">${y.clear ? 'read clearly' : y.amount_cents ? 'check this one' : 'type the amount'}</span><button type="button" class="btn btn-sm btn-ghost" data-action="amt-del" aria-label="Remove this amount">Remove</button></div>`).join('');
     return `<form class="receipt multi" data-receipt="${r.id}">
       <div class="row-between"><strong>${found.length || 'No'} receipt${found.length === 1 ? '' : 's'} found in the photo</strong><button type="button" class="btn btn-sm btn-ghost" data-action="view-receipt" data-path="${esc(r.storage_path)}">Photo</button></div>
+      ${readerNote(r)}
       ${x.notes?.length ? x.notes.map((n) => `<p class="flag warn">${esc(n)}</p>`).join('') : ''}
       <div class="amts">${rows}</div>
       <button type="button" class="link" data-action="amt-add">+ Add a receipt it missed</button>
@@ -803,12 +811,13 @@ function receiptReview(r) {
   const amount = r.amount_cents ?? x.amount_cents;
   return `<form class="receipt" data-receipt="${r.id}">
     <button type="button" class="thumb" data-action="view-receipt" data-path="${esc(r.storage_path)}">View photo</button>
+    ${readerNote(r)}
     ${x.notes?.length ? x.notes.map((n) => `<p class="flag warn">${esc(n)}</p>`).join('') : ''}
     <div class="row-2">
       <label class="field ${x.uncertain ? 'uncertain' : ''}">Amount${x.uncertain ? ' (check)' : ''}<input name="amount" inputmode="decimal" value="${amount ? (amount / 100).toFixed(2) : ''}" placeholder="Type the total"></label>
       <label class="field">This is<select name="kind">
         <option value="transaction" ${x.kind !== 'settlement' ? 'selected' : ''}>One card payment</option>
-        <option value="settlement" ${x.kind === 'settlement' ? 'selected' : ''}>Settlement / day total</option></select></label>
+        <option value="settlement" ${x.kind === 'settlement' ? 'selected' : ''}>Settlement report (check only, not added)</option></select></label>
     </div>
     ${x.candidates?.length > 1 ? `<p class="muted small">Amounts seen: ${x.candidates.map((c) => money(c)).join(', ')}</p>` : ''}
     <div class="row-2"><label class="field">Reference (optional)<input name="ref" value="${esc(x.txn_ref || '')}"></label>
@@ -829,6 +838,46 @@ function syncMulti(f) {
 }
 document.addEventListener('input', (e) => { if (e.target.classList?.contains('amt')) syncMulti(e.target.closest('form')); });
 
+/** Read a receipts photo on the phone: the free PaddleOCR reader, or the backup reader (always checked by a person). */
+async function readPhoto(file, say = () => {}) {
+  say('Reading the receipts…');
+  let ocr = await readReceiptPaddle(file);
+  if (ocr) return ocr;
+  const why = lastReaderError || 'unknown'; // live binding: set by readReceiptPaddle
+  say('Reading the receipts (backup reader)…');
+  ocr = await readReceipt(file);
+  if (ocr?.extraction) {
+    ocr.extraction.uncertain = true;
+    ocr.extraction.reader = 'backup';
+    ocr.extraction.reader_error = why;
+    // the backup reader often misses digits: never let it decide this is a settlement report
+    if (ocr.extraction.kind === 'settlement') ocr.extraction.kind = 'transaction';
+  }
+  return ocr || { text: null, confidence: null, extraction: { reader: 'none', reader_error: why, uncertain: true, notes: ['The phone could not read this photo. Type the amounts.'] } };
+}
+
+/** Count a clearly read photo straight away (it can still be removed). Returns a status line. */
+async function autoConfirm(receiptId, x) {
+  if (!x?.amount_cents || x.uncertain || x.kind === 'settlement' || x.reader !== 'paddle') return 'Check the amounts below';
+  const c = await rpc('confirm_receipt', { p_receipt: receiptId, p_kind: 'transaction', p_amount_cents: x.amount_cents, p_is_refund: !!x.is_refund, p_provider: x.provider || null, p_txn_ref: x.txn_ref || null }).catch(() => null);
+  return c && !c.duplicate ? `${x.multi ? `${x.receipts.filter((y) => !y.declined).length} receipts read, ` : ''}${money(x.amount_cents)} added` : 'Uploaded, check the amounts';
+}
+
+/** Start the free reader while the paperwork is open, and say how it's going. */
+async function prepareReader() {
+  try {
+    const P = await import('./paddle.js');
+    const show = (st) => { const el = $('#readerState'); if (!el) return;
+      el.className = `reader-state small ${st.status === 'failed' ? 'flag warn' : 'faint'}`;
+      el.innerHTML = st.status === 'ready' ? '<span class="geo-dot dark on"></span>Receipt reader ready'
+        : st.status === 'loading' ? '<span class="geo-dot dark"></span>Getting the receipt reader ready (first time it downloads about 40 MB; Wi-Fi helps)…'
+        : st.status === 'failed' ? `The free receipt reader couldn't start: ${esc(st.error || 'unknown')}. Photos still upload; you'll type the amounts. <button class="link inline" data-action="retry-reader">Try again</button>` : ''; };
+    if (!prepareReader.sub) prepareReader.sub = P.onReaderState(show);
+    show(P.readerState());
+    if (P.readerState().status === 'idle') P.warmReader().catch(() => {});
+  } catch (e) { const el = $('#readerState'); if (el) el.textContent = `Receipt reader unavailable: ${e.message}`; }
+}
+
 async function handleReceiptFiles(files) {
   const box = $('#uploadProgress');
   for (const file of files) {
@@ -843,24 +892,10 @@ async function handleReceiptFiles(files) {
         if (!e.offline) throw e;
         await queueUpload(item); row.textContent = `${file.name}: no signal, it will upload and wait for a check`; continue;
       }
-      let ocr = null; let x = null;
-      if (S.ocr) {
-        // Free, on the phone: PaddleOCR reads each receipt strip. First use downloads the reader once (~25 MB).
-        row.textContent = 'Reading the receipts…';
-        ocr = await readReceiptPaddle(file);
-        if (!ocr) {                                                    // backup reader: its amounts always wait for a check
-          row.textContent = 'Reading the receipts (backup reader)…';
-          ocr = await readReceipt(file);
-          if (ocr?.extraction?.multi) ocr.extraction.uncertain = true;
-        }
-        x = ocr?.extraction || null;
-      }
+      const ocr = S.ocr ? await readPhoto(file, (t) => { row.textContent = t; }) : null;
+      const x = ocr?.extraction || null;
       const res = await registerReceipt(item, path, ocr);
-      if (!res.duplicate && x?.amount_cents && !x.uncertain && x.kind !== 'settlement') {
-        // Every receipt read clearly and adds up: count it now (it can still be removed).
-        const c = await rpc('confirm_receipt', { p_receipt: res.id, p_kind: 'transaction', p_amount_cents: x.amount_cents, p_is_refund: !!x.is_refund, p_provider: x.provider || null, p_txn_ref: x.txn_ref || null }).catch(() => null);
-        row.textContent = c && !c.duplicate ? `${x.multi ? `${x.receipts.filter((y) => !y.declined).length} receipts read, ` : ''}${money(x.amount_cents)} added` : 'Uploaded, check the amounts';
-      } else row.textContent = res.duplicate ? 'That photo was already added (ignored)' : 'Check the amounts below';
+      row.textContent = res.duplicate ? 'That photo was already added (ignored)' : await autoConfirm(res.id, x);
     } catch (e) { row.textContent = `${file.name}: ${e.message}`; row.className = 'flag bad'; }
   }
   await refreshReceipts();
@@ -917,6 +952,7 @@ async function renderClose() {
       ${cardPays.length ? `<ul class="list">${cardPays.map(rcptRow).join('')}</ul>` : ''}
       ${toCheck.length ? `<div class="stack">${toCheck.map(receiptReview).join('')}</div>` : ''}
       ${queued.length ? `<p class="flag warn">${queued.length} photo(s) waiting for signal to upload.</p>` : ''}
+      <p id="readerState" class="reader-state faint small" aria-live="polite"></p>
       <div id="uploadProgress" class="stack"></div>
       <div class="btn-row"><label class="btn btn-accent file-btn">Photo of receipts<input id="eodReceipts" type="file" accept="image/*" multiple hidden></label>
         <button type="button" class="btn btn-ghost" data-action="eod-manual-card">No receipt?</button></div>
@@ -987,6 +1023,7 @@ async function renderClose() {
   E.paint = paint;
   root.querySelectorAll('.counter-val, #eodCash').forEach((i) => { i.oninput = paint; i.onfocus = () => i.select(); });
   const rf = $('#eodReceipts'); if (rf) rf.onchange = () => handleReceiptFiles([...rf.files]);
+  if (S.ocr) prepareReader();
   root.querySelectorAll('form.receipt.multi').forEach(syncMulti);
   paint();
   if (!E.confirmed) checkWhere();
@@ -1709,7 +1746,16 @@ view.addEventListener('click', async (e) => {
         if (!amt) { toast('Type the amount shown on the receipt', 'bad'); break; }
         const res = await rpc('confirm_receipt', { p_receipt: f.dataset.receipt, p_kind: f.kind.value, p_amount_cents: amt, p_is_refund: f.refund.checked, p_provider: f.provider.value || null, p_txn_ref: f.ref.value || null });
         if (res.duplicate) { toast(res.message, 'bad'); break; }
-        await refreshReceipts(); toast('Receipt confirmed', 'good'); break; }
+        await refreshReceipts(); toast(f.kind.value === 'settlement' ? 'Saved as a settlement report: it is only a cross-check and does NOT add to the card total' : 'Added to the card total', f.kind.value === 'settlement' ? 'warn' : 'good'); break; }
+      case 'retry-reader': { const P = await import('./paddle.js'); P.warmReader().catch(() => {}); break; }
+      case 'reread-receipt': { busy(el, true); el.textContent = 'Reading…';
+        try {
+          const blob = await (await fetch(await signedUrl('receipts', el.dataset.path, 300))).blob();
+          const ocr = await readPhoto(blob, (t) => { el.textContent = t.replace('the receipts', ''); });
+          await rpc('update_receipt_reading', { p_receipt: id, p_ocr_text: ocr?.text ?? null, p_extraction: ocr?.extraction ?? null });
+          const msg = await autoConfirm(id, ocr?.extraction);
+          await refreshReceipts(); toast(ocr?.extraction?.reader === 'paddle' ? msg : `Still the backup reader: ${ocr?.extraction?.reader_error || 'unknown'}`, ocr?.extraction?.reader === 'paddle' ? 'good' : 'bad');
+        } finally { busy(el, false); } break; }
       case 'reject-receipt': { const why = await ask('Not a receipt? Say what it is.', { ok: 'Remove', input: 'e.g. blurry duplicate' }); if (!why) break;
         await rpc('reject_receipt', { p_receipt: id, p_reason: why }); await refreshReceipts(); break; }
       case 'view-receipt': window.open(await signedUrl('receipts', el.dataset.path, 120), '_blank', 'noopener'); break;

@@ -538,3 +538,6 @@ main:focus, main:focus-visible { outline: none; }
 .date-pick { flex: 1; min-width: 0; }
 .date-pick input { width: 100%; min-height: 44px; padding: 0 12px; border-radius: 12px; border: 1px solid var(--line-2); background: var(--s2); color: var(--text); font: 500 15px var(--font); color-scheme: dark; }
 .date-bar .btn-sm { flex: none; min-height: 44px; }
+.reader-state { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 0; }
+.reader-note { display: grid; gap: 6px; padding: 10px 12px; border-radius: 12px; background: var(--s3); }
+.reader-note .btn { justify-self: start; }

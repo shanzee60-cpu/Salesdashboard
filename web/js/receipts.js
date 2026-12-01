@@ -52,7 +52,8 @@ export function parseReceiptText(text) {
   if (distinctKeyed.length === 1) amount = distinctKeyed[0];
   else if (distinctKeyed.length === 0 && new Set(all.map(Math.abs)).size === 1) amount = Math.abs(all[0]);
 
-  const isSettlement = /SETTLEMENT|SUMMARY|BATCH|TOTALS REPORT|SHIFT TOTALS|DAILY TOTALS|END OF DAY/.test(upper);
+  // "BATCH NO" is printed on every Smartpay receipt, so it does not mean a settlement report
+  const isSettlement = /SETTLEMENT|SUMMARY|BATCH TOTALS?\b|TOTALS REPORT|SHIFT TOTALS|DAILY TOTALS|END OF DAY/.test(upper);
   const isRefund = /\bREFUND\b|\bRETURN\b/.test(upper);
   const approved = /APPROVED|ACCEPTED|\b00\b ?APPROVED|TRANSACTION SUCCESSFUL/.test(upper);
   const declined = /DECLINED|CANCELLED|NOT APPROVED|ERROR/.test(upper);
@@ -239,7 +240,9 @@ const toBlob = (canvas) => { const c = document.createElement('canvas'); c.width
  * Free, on-device reading: PaddleOCR on each receipt strip (accurate on dot-printed receipts).
  * Resolves null if PaddleOCR can't load, so the caller can fall back.
  */
+export let lastReaderError = null;
 export async function readReceiptPaddle(file) {
+  lastReaderError = null;
   try {
     const { paddleRead } = await import('./paddle.js');
     const crops = await receiptCrops(file);
@@ -248,8 +251,8 @@ export async function readReceiptPaddle(file) {
     const multi = parseReceiptsPhoto({ text, blocks });
     const single = parseReceiptText(text);
     const extraction = multi.receipts.length <= 1 && (single.kind === 'settlement' || !multi.receipts.length) ? single : { ...multi, source: 'paddle' };
-    return { text, confidence: null, extraction };
-  } catch { return null; }
+    return { text, confidence: null, extraction: { ...extraction, reader: 'paddle' } };
+  } catch (e) { lastReaderError = String(e?.message || e || 'unknown').slice(0, 300); return null; }
 }
 
 /**

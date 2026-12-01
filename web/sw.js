@@ -1,7 +1,7 @@
 // Service worker: keeps the app shell available offline so a rep can open the app
 // and record sales with no signal (sales queue on the device until it reconnects).
 // Data requests (Supabase) are never cached here.
-const CACHE = 'wakawax-shell-v5';
+const CACHE = 'wakawax-shell-v6';
 const SHELL = ['./', './index.html', './styles.css', './manifest.webmanifest', './js/app.js', './js/api.js', './js/util.js',
   './js/receipts.js', './js/invoice-pdf.js', './js/perf.js', './js/charts.js', './js/paddle.js', './js/formlink.js', './js/ocr-worker.js', './vendor/paddle-core.mjs', './fonts/Geist-Variable.woff2', './js/config.js', './icons/logo.png', './icons/favicon-64.png', './icons/icon-192.png'];
 self.addEventListener('install', (e) => { e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting())); });
