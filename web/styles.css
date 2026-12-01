@@ -530,3 +530,11 @@ main:focus, main:focus-visible { outline: none; }
 .amt-row .amt { min-height: 42px; font-variant-numeric: tabular-nums; font-weight: 600; }
 .amt-row.unclear .amt { border-color: var(--warn); background: var(--warn-soft); }
 .amt-total { font-size: var(--t-xl); font-variant-numeric: tabular-nums; }
+
+/* Home: pick any date (fill in past days) */
+.date-bar { display: flex; align-items: center; gap: 8px; }
+.date-bar .round { width: 44px; height: 44px; flex: none; font-size: 24px; }
+.date-bar .round.ghost { visibility: hidden; }
+.date-pick { flex: 1; min-width: 0; }
+.date-pick input { width: 100%; min-height: 44px; padding: 0 12px; border-radius: 12px; border: 1px solid var(--line-2); background: var(--s2); color: var(--text); font: 500 15px var(--font); color-scheme: dark; }
+.date-bar .btn-sm { flex: none; min-height: 44px; }

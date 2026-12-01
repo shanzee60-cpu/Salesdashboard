@@ -327,6 +327,38 @@ await step('at a servo that is not saved yet, the map finds it, selects it and s
   assert.equal(st.args.p_station, saved);
 });
 
+await step('pick a past date on Home, fill it in late and close it; selling stays on today', async () => {
+  await page.goto(page.url().split('#')[0] + '#home'); await page.locator('#homeDate').waitFor();
+  const past = await page.evaluate(() => { const has = new Set(window.__mock.db.shifts.filter((x) => x.status !== 'cancelled').map((x) => x.business_date));
+    const d = new Date(); for (let i = 3; i < 40; i++) { const k = new Date(d.getTime() - i * 864e5).toLocaleDateString('en-CA', { timeZone: 'Australia/Sydney' }); if (!has.has(k)) return k; } return null; });
+  await page.fill('#homeDate', past); await page.dispatchEvent('#homeDate', 'change');
+  await page.locator('#pastForm').waitFor();
+  if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/past-day.png` });
+  await page.getByRole('button', { name: 'Fill in this day' }).click();
+  await page.locator('#paper').getByRole('heading', { name: /Paperwork for/ }).waitFor();
+  assert.equal((await calls('start_shift')).at(-1).args.p_business_date, past, 'the shift is for the picked day');
+  await page.getByRole('button', { name: "Yes, that's right" }).click();
+  for (let i = 0; i < 4; i++) await page.click('[data-action=eod-inc][data-code=WW]');
+  await page.click('[data-action=eod-manual-card]'); await page.fill('#askInput', '60'); await page.click('#askOk');
+  await page.fill('#askInput', 'receipts lost'); await page.click('#askOk');
+  await page.locator('#cardTotal').getByText('$60.00').waitFor();
+  await page.fill('#eodCash', '45');
+  await page.click('[data-action=eod-close]'); await page.click('#askOk');
+  await page.waitForFunction(() => window.__mock.calls.some((c) => c.fn === 'end_of_day' && c.args.p_close && c.args.p_card_cents === 6000));
+  const eod = (await calls('end_of_day')).at(-1);
+  const sh = await page.evaluate((id) => window.__mock.db.shifts.find((x) => x.id === id), eod.args.p_shift);
+  assert.equal(sh.business_date, past); assert.equal(sh.status, 'closed');
+  assert.deepEqual(eod.args.p_units, { WW: 4, MF: 0 }); assert.equal(eod.args.p_cash_cents, 4500);
+  // the week strip shows the picked week; going to Log switches back to today
+  assert.equal(await page.locator('.wd.sel').count(), 1);
+  await page.goto(page.url().split('#')[0] + '#log'); await page.locator('h1', { hasText: 'Log' }).waitFor();
+  assert.notEqual(await page.evaluate(() => document.querySelector('.hello p')?.textContent || ''), '', 'Log renders');
+  await page.goto(page.url().split('#')[0] + '#home'); await page.locator('#homeDate').waitFor();
+  assert.equal(await page.inputValue('#homeDate'), past, 'Home remembers the picked day');
+  await page.click('[data-action=home-day]:has-text("Today")'); await page.locator('#homeDate').waitFor();
+  await noHScroll();
+});
+
 await step('targets, analytics, insights and profile render from recorded data', async () => {
   await page.goto(page.url().split('#')[0] + '#analytics');
   await page.getByRole('heading', { name: 'Analytics' }).waitFor();

@@ -101,8 +101,16 @@ function renderAvatar() {
   el.outerHTML = S.avatarUrl ? `<img id="meAvatar" class="avatar" src="${esc(S.avatarUrl)}" alt="">` : `<span id="meAvatar" class="avatar" aria-hidden="true">${esc(initials(S.me.full_name))}</span>`;
 }
 
+/** The day the shift screens work on: today, or a past day picked on Home to fill in late. */
+const workDay = () => (S.dayKey && S.dayKey < todayKey() ? S.dayKey : todayKey());
+async function setWorkDay(date) {
+  const want = date && date < todayKey() ? date : null;
+  if ((S.dayKey || null) === want && S.shift !== undefined) return;
+  S.dayKey = want; S.eod = null; await loadShift();
+}
+
 async function loadShift() {
-  const rows = await select('shifts', (q) => q.eq('employee_id', S.me.id).eq('business_date', todayKey()).neq('status', 'cancelled'));
+  const rows = await select('shifts', (q) => q.eq('employee_id', S.me.id).eq('business_date', workDay()).neq('status', 'cancelled'));
   S.shift = rows[0] || null;
   if (S.shift && S.shift.status !== 'day_off') {
     const [sales, recon] = await Promise.all([
@@ -446,9 +454,10 @@ function delta(cur, base, unit = '') {
   const d = (cur - base) / base; if (Math.abs(d) < 0.005) return '<span class="delta">level</span>';
   return `<span class="delta ${d > 0 ? 'up' : 'down'}">${d > 0 ? '+' : '−'}${Math.round(Math.abs(d) * 100)}%${unit}</span>`;
 }
-async function loadRecentDays(daysBack = 70) {
+async function loadRecentDays(daysBack = 70, from = null) {
   const live = S.shift?.status === 'open' && S.recon ? { ...S.recon, shift_id: S.shift.id } : null;
-  S.days = await loadDays({ employeeId: S.me.id, from: addDays(todayKey(), -daysBack), to: todayKey(), products: S.products, live });
+  const start = addDays(todayKey(), -daysBack);
+  S.days = await loadDays({ employeeId: S.me.id, from: from && from < start ? from : start, to: todayKey(), products: S.products, live });
   return S.days;
 }
 
@@ -458,16 +467,18 @@ async function renderHome(selDate) {
   if (selDate) S.homeDay = selDate;
   if (!S.homeDay || S.homeDay > today) S.homeDay = today;
   const sel = S.homeDay; const isToday = sel === today;
-  const days = await loadRecentDays();
+  await setWorkDay(sel);
+  const days = await loadRecentDays(70, addDays(periodStart(periodEnd(sel, S.org.week_start_dow, S.org.week_length_days), S.org.week_start_dow), 0));
   const T = targets();
   const d = days.get(sel) || null;
-  const sh = isToday ? S.shift : d?.shift || null;
+  const sh = S.shift || null; // the selected day's shift (today or a past day being filled in)
   const recent = [...days.values()].filter((x) => worked(x) && x.date < today && x.date >= addDays(today, -30));
   const avg = summarise(recent);
   const ringMax = T.day || null;
   const bottles = d ? d.bottles : 0;
-  const wkStart = periodStart(periodEnd(today, S.org.week_start_dow, S.org.week_length_days), S.org.week_start_dow);
+  const wkStart = periodStart(periodEnd(sel, S.org.week_start_dow, S.org.week_length_days), S.org.week_start_dow);
   const weekDays = Array.from({ length: 7 }, (_, i) => addDays(wkStart, i));
+  const thisWeek = weekDays.includes(today);
   const scale = T.day || Math.max(1, ...[...days.values()].map((x) => x.bottles));
   const st = S.stations.find((s) => s.id === (sh?.station_id || d?.station_id));
   const first = (S.me.full_name || '').split(' ')[0];
@@ -492,19 +503,27 @@ async function renderHome(selDate) {
       </form>
       <div class="row-between"><button type="button" class="link add-servo" data-action="add-station">Servo not listed?</button><button class="link" data-action="day-off">Day off today</button></div>`;
   } else if (sh?.status === 'day_off') {
-    heroBody = `<p class="target-set">Day off</p>${isToday ? `<button class="btn" data-action="delete-shift" data-id="${sh.id}" data-what="day off">Working after all? Undo day off</button>` : ''}`;
+    heroBody = `<p class="target-set">Day off</p><button class="btn" data-action="delete-shift" data-id="${sh.id}" data-what="day off">${isToday ? 'Working after all? Undo day off' : 'I worked this day: undo day off'}</button>`;
   } else if (sh) {
     heroBody = `<div class="hero-meta">
         <div class="meta"><span>${sh.status === 'open' ? 'Started' : 'Worked'}</span><strong>${sh.legacy ? longDate(sel).slice(0, 10) : timeOf(sh.opened_at)}${sh.status === 'closed' && !sh.legacy && sh.closed_at ? ` – ${timeOf(sh.closed_at)}` : ''}</strong></div>
         <a class="meta-link" href="#${sh.status === 'open' ? 'close' : 'history'}" aria-label="Details">${ICON.arrow}</a>
         <div class="meta right"><span>Servo</span><strong>${esc(st?.name || (sh.legacy ? 'Imported day' : 'Not set'))}</strong></div>
       </div>
-      ${sh.status === 'open' ? `<button class="link" style="justify-self:center" data-action="delete-shift" data-id="${sh.id}" data-what="shift">Started by mistake? Delete this shift</button>`
-        : sh.status === 'closed' && isToday ? '<a class="btn btn-xl" href="#close">Day summary &amp; paperwork</a>' : ''}`;
+      ${sh.status === 'open' ? `<button class="link" style="justify-self:center" data-action="delete-shift" data-id="${sh.id}" data-what="shift">${isToday ? 'Started by mistake? Delete this shift' : 'Delete this day'}</button>`
+        : sh.status === 'closed' && isToday ? '<a class="btn btn-xl" href="#close">Day summary &amp; paperwork</a>'
+        : sh.status === 'closed' && !sh.legacy && isManager() ? `<button class="link" style="justify-self:center" data-action="reopen-day" data-id="${sh.id}">Something wrong? Reopen to edit</button>` : ''}`;
   } else {
-    heroBody = '<p class="target-set">No record for this day</p>';
+    heroBody = `<h2 class="sr">Fill in ${longDate(sel)}</h2>
+      <p class="target-set">Nothing recorded for ${dayLabel(sel)}</p>
+      <form id="pastForm" class="stack">
+        <label class="field">Where did you work?<select name="station" required>
+          ${S.myStations.length ? stationOptions(S.myStations, lastStation()) : '<option value="">No stations set up yet</option>'}</select></label>
+        <button class="btn btn-primary btn-lg">Fill in this day</button>
+      </form>
+      <div class="row-between"><button type="button" class="link add-servo" data-action="add-station">Servo not listed?</button><button class="link" data-action="day-off" data-date="${sel}">It was a day off</button></div>`;
   }
-  if (!T.day && !(isToday && !sh)) heroBody += '<button class="link" style="justify-self:center" data-action="set-targets">Set a daily target</button>';
+  if (!T.day && sh) heroBody += '<button class="link" style="justify-self:center" data-action="set-targets">Set a daily target</button>';
 
   // day summary (closed or past days); the open day shows its paperwork instead
   const m = d && worked(d) ? d : null;
@@ -523,7 +542,13 @@ async function renderHome(selDate) {
   view.innerHTML = `
     <div class="hello"><div><h1>${greeting()}, ${esc(first)}</h1><p>${isToday ? longDate(today) : `Viewing ${longDate(sel)}`}</p></div>
       ${str >= 2 ? `<span class="chip good">${str}-day streak</span>` : ''}</div>
-    <nav class="week" aria-label="This week">${weekDays.map((k, i) => { const x = days.get(k); const p = x && worked(x) ? x.bottles / scale : 0;
+    <div class="date-bar">
+      <button class="round" data-action="home-week" data-step="-7" aria-label="Previous week">‹</button>
+      <label class="date-pick"><span class="sr">Go to a date</span><input type="date" id="homeDate" value="${sel}" max="${today}"></label>
+      ${thisWeek ? '<span class="round ghost" aria-hidden="true"></span>' : '<button class="round" data-action="home-week" data-step="7" aria-label="Next week">›</button>'}
+      ${isToday ? '' : '<button class="btn btn-sm" data-action="home-day" data-date="' + today + '">Today</button>'}
+    </div>
+    <nav class="week" aria-label="Week of ${longDate(wkStart)}">${weekDays.map((k, i) => { const x = days.get(k); const p = x && worked(x) ? x.bottles / scale : 0;
       return `<button class="wd ${k === sel ? 'sel' : ''} ${k === today ? 'today' : ''} ${k > today ? 'future' : ''}" data-action="home-day" data-date="${k}" aria-label="${longDate(k)}${x ? `, ${x.bottles} bottles` : ''}" ${k === sel ? 'aria-current="date"' : ''}>
         <span>${DOW[i]}</span><span class="wd-ring">${miniRing(x?.status === 'day_off' ? 0 : p)}<span class="wd-num">${Number(k.slice(8))}</span></span></button>`; }).join('')}</nav>
     <section class="card hero hero-card" aria-label="Today's progress">
@@ -533,10 +558,19 @@ async function renderHome(selDate) {
     </section>
     ${top && isToday ? `<a class="insight-hero ${top.tone}" href="#insights" style="text-decoration:none;color:inherit"><span class="ih-mark"></span><div><strong>${esc(top.title)}</strong><p>${esc(top.body)}</p></div></a>` : ''}
     ${notes ? `<section class="card"><h2>Needs attention</h2><ul class="list">${notes}</ul></section>` : ''}
-    ${isToday && sh?.status === 'open' ? '<div id="paper" class="paper"></div>' : summary}
+    ${sh?.status === 'open' ? '<div id="paper" class="paper"></div>' : summary}
     <div class="shortcuts"><a class="shortcut" href="#invoices">${icon('doc')}<span>Invoices</span></a><a class="shortcut" href="#history">${icon('clock')}<span>History</span></a><a class="shortcut" href="#receipts">${icon('receipt')}<span>Receipts</span></a></div>`;
 
-  if (isToday && sh?.status === 'open') await renderClose();
+  if (sh?.status === 'open') await renderClose();
+  const hd = $('#homeDate'); if (hd) hd.onchange = () => { if (hd.value) renderHome(hd.value > today ? today : hd.value); };
+  const pf = $('#pastForm');
+  if (pf) pf.onsubmit = async (e) => {
+    e.preventDefault(); const btn = pf.querySelector('button.btn-primary'); busy(btn, true);
+    try {
+      await rpc('start_shift', { p_station: pf.station.value || null, p_business_date: sel, p_opening_float_cents: 0 });
+      S.eod = null; await loadShift(); await renderHome(sel); $('#paper')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    } catch (err) { fail(err); } finally { busy(btn, false); }
+  };
   const f = $('#startForm');
   if (f) locateStations(f);
   if (f) f.onsubmit = async (e) => {
@@ -888,11 +922,11 @@ async function renderClose() {
         <button type="button" class="btn btn-ghost" data-action="eod-manual-card">No receipt?</button></div>
     </div>`;
   root.innerHTML = `
-    <section class="card eod-head"><div class="row-between"><h2>${inHome ? "Today's paperwork" : 'End of day'}</h2><span class="chip">${longDate(sh.business_date)}</span></div>
+    <section class="card eod-head"><div class="row-between"><h2>${sh.business_date !== todayKey() ? `Paperwork for ${dayLabel(sh.business_date)}` : inHome ? "Today's paperwork" : 'End of day'}</h2><span class="chip">${longDate(sh.business_date)}</span></div>
       <ol class="steps"><li class="${E.confirmed ? 'done' : 'now'}">Where</li><li class="${E.confirmed ? 'now' : ''}">Numbers</li><li>Close</li></ol></section>
 
     <section class="card step-card ${E.confirmed ? 'collapsed' : ''}" id="whereCard">
-      <div class="row-between"><h2><span class="step-no">1</span>Where were you today?</h2>${E.confirmed ? '<button class="link" data-action="eod-where">Change</button>' : ''}</div>
+      <div class="row-between"><h2><span class="step-no">1</span>Where were you ${sh.business_date !== todayKey() ? 'that day' : 'today'}?</h2>${E.confirmed ? '<button class="link" data-action="eod-where">Change</button>' : ''}</div>
       <p class="where-name">${esc(st?.name || 'No station picked')}</p>
       <p id="whereGeo" class="muted small"></p>
       ${E.confirmed ? '' : `<div id="wherePick" hidden><select id="whereSel" aria-label="Station">${stationOptions(S.myStations, E.station)}</select>
@@ -938,7 +972,7 @@ async function renderClose() {
   };
   const paint = () => {
     readNumbers();
-    const value = S.products.reduce((t, p) => t + (E.units[p.code] || 0) * (currentPrice(p.id, E.station) || 0), 0);
+    const value = S.products.reduce((t, p) => t + (E.units[p.code] || 0) * (currentPrice(p.id, E.station, sh.business_date) || 0), 0);
     const taken = (E.card || 0) + (E.cash || 0);
     const extras = taken - value;
     const bottles = S.products.map((p) => `${E.units[p.code] || 0} ${esc(p.code)}`).join(' · ');
@@ -974,6 +1008,7 @@ async function renderClose() {
 /** Step 1: compare where the phone is with the shift's station and suggest a switch if they differ. */
 async function checkWhere() {
   const E = S.eod; const out = $('#whereGeo'); if (!out) return;
+  if (S.shift?.business_date !== todayKey()) { out.textContent = 'Pick the servo you worked at that day.'; return; }
   const cur = S.stations.find((x) => x.id === E.station);
   out.innerHTML = '<span class="geo-dot dark"></span>Checking your location…';
   try {
@@ -1002,10 +1037,10 @@ async function submitEod(close) {
   const units = ledger ? null : E.units;
   if (units && !Object.values(units).some((n) => n > 0)) { toast('Enter how many you sold (or delete the shift / mark a day off)', 'bad'); return; }
   if (close) {
-    const value = S.products.reduce((t, p) => t + (E.units[p.code] || 0) * (currentPrice(p.id, E.station) || 0), 0);
+    const value = S.products.reduce((t, p) => t + (E.units[p.code] || 0) * (currentPrice(p.id, E.station, sh.business_date) || 0), 0);
     const extras = E.card + E.cash - value;
     const st = S.stations.find((x) => x.id === E.station);
-    const msg = `Close today's shift?\n\n${st?.name || ''}\n${S.products.map((p) => `${p.name}: ${E.units[p.code] || 0}`).join('\n')}\nCard ${money(E.card)} · Cash ${money(E.cash)}\nExtras ${extras < 0 ? '−' : '+'}${money(Math.abs(extras))}`;
+    const msg = `${sh.business_date !== todayKey() ? `Close ${longDate(sh.business_date)}?` : "Close today's shift?"}\n\n${st?.name || ''}\n${S.products.map((p) => `${p.name}: ${E.units[p.code] || 0}`).join('\n')}\nCard ${money(E.card)} · Cash ${money(E.cash)}\nExtras ${extras < 0 ? '−' : '+'}${money(Math.abs(extras))}`;
     if (!(await ask(msg, { ok: 'Close shift' }))) return;
   }
   if (outboxItems().length) { toast('Some sales have not synced yet. Wait for signal, then try again.', 'bad'); return; }
@@ -1023,7 +1058,7 @@ async function deleteShift(id, what = 'shift') {
   const [s] = await select('shifts', (q) => q.eq('id', id));
   await rpc('cancel_shift', { p_shift: id, p_reason: why });
   S.eod = null;
-  if (s?.business_date === todayKey()) await loadShift();
+  if (s?.business_date === workDay()) await loadShift();
   toast(what === 'day off' ? 'Day off removed' : 'Shift deleted', 'good');
   return true;
 }
@@ -1698,7 +1733,10 @@ view.addEventListener('click', async (e) => {
       case 'confirm-form': if (!(await ask('Did Google show "Your response has been recorded"? Only confirm if it did.', { ok: 'Yes, it did' }))) break;
         await rpc('confirm_submission', { p_shift: S.shift.id }); renderClose(); toast('Paperwork marked as submitted', 'good'); break;
       case 'retry-form': await rpc('retry_submission', { p_shift: S.shift.id }); renderClose(); break;
-      case 'day-off': if (!(await ask(`Mark ${longDate(todayKey())} as a day off?`))) break; await rpc('mark_day_off', { p_business_date: todayKey() }); await loadShift(); renderHome(); break;
+      case 'day-off': { const dd = el.dataset.date || todayKey(); if (!(await ask(`Mark ${longDate(dd)} as a day off?`))) break; await rpc('mark_day_off', { p_business_date: dd }); await loadShift(); renderHome(dd); break; }
+      case 'home-week': { const nd = addDays(S.homeDay || todayKey(), +el.dataset.step); await renderHome(nd > todayKey() ? todayKey() : nd); break; }
+      case 'reopen-day': { const why = await ask('Reopen this day to change it? Say why.', { ok: 'Reopen', input: 'e.g. wrong cash count' }); if (!why) break;
+        await rpc('reopen_shift', { p_shift: id, p_reason: why }); S.eod = null; await loadShift(); await renderHome(S.homeDay); toast('Reopened. Change it below, then close it again.', 'good'); break; }
       case 'mark-off': if (!(await ask(`Mark ${longDate(el.dataset.date)} as a day off?`))) break; await rpc('mark_day_off', { p_business_date: el.dataset.date }); renderHistory(); break;
       case 'shift-detail': await shiftDetail(id); break;
       case 'read-notif': await supabase.from('notifications').update({ read_at: new Date().toISOString() }).eq('id', id); await loadNotifications(); renderHome(); break;
@@ -1799,6 +1837,8 @@ async function route() {
   }
   document.body.classList.remove('signed-out');
   setNav(name);
+  // Logging and selling are always for today; only Home (and its paperwork) can work on a past day.
+  if (!['home', 'close', 'receipts'].includes(name) && S.dayKey) await setWorkDay(null);
   const fn = ROUTES[name] || renderHome;
   const changed = route.last !== name; route.last = name;
   if (changed) { showHeader(); window.scrollTo(0, 0); }
